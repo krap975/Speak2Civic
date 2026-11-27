@@ -1,0 +1,20 @@
+services:
+  backend:
+    build: ./backend
+    init: true
+    shm_size: 256mb
+    environment:
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      DESKTOP_WS_URL: ws://127.0.0.1:6080
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 6
+  frontend:
+    build: ./frontend
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:80"
