@@ -142,7 +142,8 @@ def test_demo_runs_end_to_end_and_blocks_private_commands(monkeypatch):
         result = client.post("/api/agent/run", json={"demo": True})
         assert result.status_code == 202
         assert result.json()["state"] == "RUNNING"
-        deadline = time.monotonic() + 10
+        # Two isolated Chromium processes can start slowly on Windows CI.
+        deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             state = client.get("/api/session").json()
             if state["desktopReady"]:

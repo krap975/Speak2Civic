@@ -224,6 +224,7 @@ __marimo__/
 
 # Speak2Civic
 node_modules/
+.venv312/
 .env.*
 !.env.example
 playwright-report/

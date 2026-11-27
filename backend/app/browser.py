@@ -5,6 +5,7 @@ from urllib.parse import urljoin
 import httpx
 from playwright.async_api import BrowserContext, Error, Page, Route, async_playwright
 
+from .observer import OBSERVE, build_context
 from .demo import DOCUMENTS, PRIVATE_SIGNIN
 from .policy import CATALOG, DEMO_DESTINATIONS, PolicyViolation, approved_url
 
@@ -12,9 +13,11 @@ MAX_DOCUMENT_BYTES = 6 * 1024 * 1024
 MAX_REDIRECTS = 4
 CSP = "default-src 'none'; style-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-same-origin"
 INSPECT = """(destinations) => {
+    const visible = el => el.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})
+        && !el.closest('form,[hidden],[aria-hidden=true]');
     const hyperlinks = new Set(
         [...document.querySelectorAll('a[href]')]
-            .map(link => link.href)
+            .filter(visible).map(link => link.href)
     );
     const sensitive = document.querySelector([
         'input[type=password]', 'input[autocomplete=one-time-code]',
@@ -168,6 +171,8 @@ class BrowserController:
         self.history.append(await self._load(url))
 
     async def inspect(self) -> dict:
+        if self.private:
+            raise PolicyViolation("Observation is disabled during private control.")
         if not self.page or not self.history:
             raise PolicyViolation("Open an approved public page first.")
         url = self.page.url
@@ -178,6 +183,10 @@ class BrowserController:
         )
         data["destination"] = next(key for key, item in CATALOG.items() if item.url == url)
         data["canGoBack"] = len(self.history) > 1
+        # Sensitive pages trigger handoff without extracting their text.
+        if not data["requiresControl"]:
+            raw = await self.page.evaluate(OBSERVE)
+            data["context"] = build_context(raw, url, data).model_dump()
         return data
 
     async def click(self, destination: str):

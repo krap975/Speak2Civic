@@ -105,6 +105,7 @@ class AgentSession:
                 self.snapshot = snapshot
                 if operation == "guide":
                     links = [key for key in snapshot["links"] if key in DESTINATIONS and key != snapshot["destination"]]
+                    self._require_public()
                     self.recommendation = await recommend(links) or next(iter(links), None)
                 self.state = State.COMPLETED
                 self._record(ACTIVITY[operation])
@@ -183,6 +184,7 @@ class AgentSession:
         return self.status()
 
     async def _next_model_step(self, topics, visited):
+        self._require_public()
         model = asyncio.create_task(agent.propose(topics, self.snapshot, visited))
         stop = asyncio.create_task(self.cancel.wait())
         try:
