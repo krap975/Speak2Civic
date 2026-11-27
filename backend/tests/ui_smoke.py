@@ -28,9 +28,9 @@ async def main(base):
             };
         """)
         await page.goto(base)
-        status = page.get_by_role("status")
+        status = page.get_by_label("Assistant status", exact=True)
         await expect(status).to_have_text("Ready")
-        await expect(page.get_by_role("heading", name="Public service navigator")).to_be_visible()
+        await expect(page.get_by_role("heading", name="How can I help you today?")).to_be_visible()
         await page.get_by_role("combobox", name="Assistant language").select_option("tanglish")
         await page.get_by_role("button", name="Speak", exact=True).click()
         await page.wait_for_function("window.testCapture === 'local'")
@@ -57,9 +57,11 @@ async def main(base):
                 raise AssertionError("The public viewer connected during private mode")
         except InvalidStatus as error:
             assert error.response.status_code == 403
-        await page.get_by_role("button", name="Resume").click()
+        await page.get_by_role("button", name="Resume Assistant", exact=True).click()
+        await page.get_by_role("dialog", name="Resume the assistant?").get_by_role("button", name="Resume Assistant", exact=True).click()
         await expect(status).to_have_text("Ready")
         await expect(page.locator('iframe[title="Private browser"]')).to_have_count(0)
+        await page.get_by_text("Activity timeline", exact=True).click()
         await expect(page.get_by_text("Opened Practice sign-in.", exact=True).last).to_be_visible()
         await browser.close()
 

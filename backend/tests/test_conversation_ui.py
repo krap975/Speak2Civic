@@ -107,7 +107,7 @@ async def test_voice_followup_interruption_sources_and_private_pause(monkeypatch
             await expect(page.get_by_label('Voice interaction state')).to_have_text('Listening')
             await page.get_by_role('button', name='Interrupt', exact=True).click()
             await expect(page.get_by_label('Voice interaction state')).to_have_text('Ready for a follow-up')
-            await page.get_by_role('button', name='Take Control', exact=True).click()
+            await page.get_by_role('button', name='Take Private Control', exact=True).click()
             await expect(page.get_by_label('Voice interaction state')).to_have_text('Paused')
             await expect(page.get_by_role('button', name='Speak', exact=True)).to_be_disabled()
             assert not await page.evaluate('window.recording || window.speechSynthesis.speaking')

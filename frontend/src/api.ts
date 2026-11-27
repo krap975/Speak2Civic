@@ -2,6 +2,7 @@ export type State = 'IDLE' | 'RUNNING' | 'PRIVATE' | 'COMPLETED' | 'ERROR';
 export type Operation = 'navigate' | 'click' | 'scroll' | 'back' | 'inspect' | 'guide';
 
 export interface PageSummary {
+  context?: { title: string; url: string };
   destination: string;
   links: string[];
   headings: number;
@@ -53,14 +54,19 @@ export interface Session {
 }
 
 export async function request<T>(path: string, data?: object): Promise<T> {
-  const response = await fetch(`/api/${path}`, data === undefined ? undefined : {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(data),
-  });
+  let response: Response;
+  try {
+    response = await fetch(`/api/${path}`, data === undefined ? undefined : {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
+    });
+  } catch { throw new Error('Cannot reach the assistant. Check your connection and try again.'); }
   if (!response.ok) {
-    const body = await response.json().catch(() => null);
-    throw new Error(body?.detail ?? 'The local service could not complete the request.');
+    // Never render arbitrary server/proxy exception bodies in the interface.
+    throw new Error(response.status === 409 ? 'The assistant is paused or busy. Resume or stop the current task first.' :
+      response.status === 400 || response.status === 422 ? 'That request is unavailable. Choose an approved public service and try again.' :
+      response.status === 502 ? 'The page could not be opened. Try again or choose another public service.' :
+      'The assistant is temporarily unavailable. Please try again.');
   }
-  return response.json() as Promise<T>;
+  try { return await response.json() as T; }
+  catch { throw new Error('The assistant returned an incomplete response. Please reconnect.'); }
 }

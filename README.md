@@ -18,14 +18,20 @@ Open **http://localhost:8080**. The first build downloads Chromium and other dep
 
 1. Select **Try the simulated portal**. The assistant opens a fictional public portal, follows the practice service link, and reaches the practice sign-in page.
 2. When **Private control** appears, enter the dummy passphrase `practice-demo` in the browser panel and select **Check dummy passphrase**. Use dummy information only. The simulation checks the input inside the private page and makes no server request.
-3. Select **Resume**. The private browser closes and the assistant becomes available again.
+3. Select **Resume Assistant** and confirm. The private browser closes, its state is discarded, and the assistant becomes available again.
 
 ### Real public information
 
 - Type “Where do I find driving licence information?”, “கல்வி உதவித்தொகை எங்கே கிடைக்கும்?”, or “Maruthuvam sevai enga kidaikkum?”. Keyless mode matches supported public topics locally.
 - Use **Speak** with a Chromium browser that supports on-device Web Speech recognition and has the selected language pack. Tanglish uses the English (India) recognizer and accepts mixed-language intent keywords. Text input is always available.
 - Turn **Voice on** for spoken replies. Available voices and Tamil pronunciation depend on the browser and operating system.
-- Choose an official public destination directly from the browser panel. **Stop** cancels reasoning and prevents subsequent steps. A public page load already in progress drains before control changes.
+- Open **Public page controls** in the browser panel to choose a destination directly. **Interrupt** stops speech/listening and cancels an active task. A public page load already in progress drains before control changes.
+
+### Desktop and mobile workspace
+
+Desktop shows the conversation beside the browser. On phones and smaller tablets, use **Conversation** and **Browser** to switch views. The microphone and text input stay near the bottom; each spoken follow-up requires a new tap. **Expand browser** provides a larger, keyboard-accessible viewer without restarting its stream. **Reconnect browser viewer** reloads the viewer if its connection is lost. The activity timeline and manual public-page controls are collapsible.
+
+Ask follow-ups such as “What documents do I need?”, “Explain this page”, “Go back”, or “Explain in Tamil”. Official sources appear as links in the conversation. Guidance states when the current page cannot establish requirements. Missing on-device speech support or microphone permission does not prevent text input.
 
 ### Optional Gemini
 
@@ -35,13 +41,13 @@ Copy `.env.example` to `.env` and set `GEMINI_API_KEY` in that file. The default
 
 Speak2Civic is a single-user local application. The assistant can fetch only specific public HTTPS pages and validates every redirect. It does not execute portal scripts, submit forms, or automate sign-in, OTPs, CAPTCHAs, payments, or official submissions. Public pages that depend on JavaScript may look different in the read-only browser.
 
-Keep personal information out of the assistant input. Conversations retain topic labels and fixed responses in memory. The model receives only approved catalog identifiers, with no raw transcript, webpage content, or credentials. On-device speech is required for microphone input. The assistant pauses its microphone controls and browser/model operations for private handoff.
+Keep personal information out of the assistant input. Session memory retains catalog goals, allowed language/state preferences and bounded public context. Chat retains structured intent codes and attributed public excerpts rather than raw user transcripts. The model receives recognized goals, navigation metadata and sanitized public context or excerpt candidates, with no credentials or private page data. On-device speech is required for microphone input. The assistant pauses its microphone controls and browser/model operations for private handoff.
 
-**Take Control** opens a separate browser and display at the approved public entry page. The private browser is operated by the user and can follow links like a normal browser. Resume explicitly closes that private browser, discarding its cookies, form state, and navigation history. The public viewer never attaches to the private display.
+**Take Private Control** opens a separate browser and display at the approved public entry page. The private browser is operated by the user and can follow links like a normal browser. **Resume Assistant** explains and confirms closure of that private browser, discarding its cookies, form state, and navigation history. The public viewer never attaches to the private display. The shell never reads the private viewer's content or address.
 
 ## Develop and test
 
-From a Python 3.12 environment:
+Build the frontend first with `npm ci && npm run build` from `frontend`, so the production-UI browser tests have current assets. Then, from a Python 3.12 environment:
 
 ```sh
 cd backend
@@ -50,7 +56,7 @@ python -m playwright install chromium
 python -m pytest
 ```
 
-From `frontend`, use Node.js 24 and run `npm ci && npm run build`. For development without Docker, start `uvicorn app.main:app --port 8000 --no-access-log` from `backend` and `npm run dev` from `frontend`. This runs headless Chromium and the public demo. Docker Compose supplies both interactive desktops.
+Use Node.js 24 for the frontend. For development without Docker, start `uvicorn app.main:app --port 8000 --no-access-log` from `backend` and `npm run dev` from `frontend`. This runs headless Chromium and the public demo. The UI explicitly reports when no live viewer is connected; chat, navigation and the demo remain available. Docker Compose supplies both interactive desktops. Production-UI tests skip if no build exists; the Phase 6 viewport tests save controlled-fixture screenshots in ignored `.phase6-artifacts/`.
 
 With Compose running, run `python tests/ui_smoke.py http://localhost:8080` from `backend` to check the web UI and both desktop streams with a mocked microphone.
 

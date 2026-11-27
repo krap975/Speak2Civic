@@ -8,7 +8,7 @@ export interface LocalRecognition {
   continuous: boolean;
   interimResults: boolean;
   onresult: ((event: SpeechEvent) => void) | null;
-  onerror: (() => void) | null;
+  onerror: ((event?: { error?: string }) => void) | null;
   onend: (() => void) | null;
   start(): void;
   abort(): void;
