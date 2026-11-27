@@ -128,7 +128,8 @@ async def test_running_operation_drains_before_handoff_and_desktop_closes_before
     await asyncio.sleep(0)
     browser.handoff.assert_not_awaited()
     release.set()
-    assert (await running)["state"] == State.COMPLETED
+    assert (await running)["page"] is None
+    browser.inspect.assert_not_awaited()
     assert (await handoff)["state"] == State.PRIVATE
     stop = await session.connect_desktop()
     assert stop and await session.connect_desktop() is None

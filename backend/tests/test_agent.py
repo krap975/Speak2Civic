@@ -37,6 +37,9 @@ def snapshot(destination, links=None, sensitive=False):
     return {
         "destination": destination, "links": links or [], "headings": 1,
         "scrollPercent": 0, "requiresControl": sensitive, "canGoBack": False,
+        "context": {"url": DESTINATIONS[destination].url, "title": "Public", "headings": [], "text": [],
+                    "elements": [{"kind": "link", "label": key, "identifier": f"catalog:{key}"} for key in (links or [])],
+                    "destination": destination, "can_go_back": False, "scroll_percent": 0} if destination in DESTINATIONS else None,
     }
 
 
@@ -67,7 +70,7 @@ async def test_bounded_validated_model_calls(monkeypatch):
     browser.inspect.side_effect = [snapshot("india", ["services"]), snapshot("services", ["transport"]), snapshot("transport")]
     model = AsyncMock(side_effect=[
         agent.ToolCall(operation="navigate", destination="india"),
-        agent.ToolCall(operation="click", destination="services"),
+        agent.ToolCall(operation="click", identifier="catalog:services"),
         agent.ToolCall(operation="navigate", destination="https://example.test"),
     ])
     monkeypatch.setattr(agent, "propose", model)
@@ -78,7 +81,7 @@ async def test_bounded_validated_model_calls(monkeypatch):
     assert result["page"]["destination"] == "transport"
     assert model.await_count <= agent.MAX_STEPS
     assert all(call.args[0] == ("transport",) for call in model.await_args_list)
-    assert [call.args[0] for call in browser.click.await_args_list] == ["services", "transport"]
+    assert [call.args[0] for call in browser.click_identifier.await_args_list] == ["catalog:services", "catalog:transport"]
     browser.navigate.assert_awaited_once_with(DESTINATIONS["india"].url)
 
 
@@ -190,13 +193,13 @@ async def test_gemini_function_declaration_and_public_only_payload(monkeypatch):
     generate = AsyncMock(return_value={"candidates": [{"content": {"parts": [{
         "functionCall": {
             "name": "browser_step",
-            "args": {"operation": "click", "destination": "services"},
+            "args": {"operation": "click", "identifier": "catalog:services"},
         },
     }]}}]})
     monkeypatch.setattr(agent, "generate", generate)
     page = {**snapshot("india", ["services", "demo-home"]), "raw": "untrusted page message"}
     result = await agent.propose(("services",), page, [])
-    assert result.operation == "click" and result.destination == "services"
+    assert result.operation == "click" and result.identifier == "catalog:services"
     payload, = generate.await_args.args
     assert payload["toolConfig"]["functionCallingConfig"]["mode"] == "ANY"
     assert "untrusted page message" not in str(payload)

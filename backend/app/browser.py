@@ -49,6 +49,7 @@ class BrowserController:
         self.context: BrowserContext | None = None
         self.page: Page | None = None
         self.history: list[str] = []
+        self.suspended = False
         self.private = False
         self._requested_url: str | None = None
         self._document: tuple[str, bytes] | None = None
@@ -121,6 +122,8 @@ class BrowserController:
     async def _fetch_document(self, url: str) -> tuple[str, str, bytes]:
         # Validate before each request and keep cookies out of redirects.
         for _ in range(MAX_REDIRECTS + 1):
+            if self.private or self.suspended:
+                raise PolicyViolation("Public browsing is suspended.")
             url = approved_url(url)
             async with httpx.AsyncClient(
                 timeout=6, follow_redirects=False, transport=self.transport,
@@ -146,7 +149,7 @@ class BrowserController:
         raise PolicyViolation("The portal exceeded the approved redirect limit.")
 
     async def _load(self, url: str) -> str:
-        if self.private:
+        if self.private or self.suspended:
             raise PolicyViolation("The assistant cannot open pages during private control.")
         try:
             async with asyncio.timeout(12):
@@ -154,7 +157,11 @@ class BrowserController:
                     content_type, body = "text/html; charset=utf-8", DOCUMENTS[url].encode()
                 else:
                     url, content_type, body = await self._fetch_document(url)
+            if self.private or self.suspended:
+                raise PolicyViolation("Public browsing is suspended.")
             page = await self._agent_page()
+            if self.private or self.suspended:
+                raise PolicyViolation("Public browsing is suspended.")
             self._requested_url = url
             self._document = (content_type, body)
             await page.goto(url, wait_until="domcontentloaded")
@@ -171,7 +178,7 @@ class BrowserController:
         self.history.append(await self._load(url))
 
     async def inspect(self) -> dict:
-        if self.private:
+        if self.private or self.suspended:
             raise PolicyViolation("Observation is disabled during private control.")
         if not self.page or not self.history:
             raise PolicyViolation("Open an approved public page first.")
@@ -181,11 +188,15 @@ class BrowserController:
         data = await self.page.evaluate(
             INSPECT, [[key, item.url] for key, item in CATALOG.items()],
         )
+        if self.private or self.suspended:
+            raise PolicyViolation("Observation was suspended.")
         data["destination"] = next(key for key, item in CATALOG.items() if item.url == url)
         data["canGoBack"] = len(self.history) > 1
         # Sensitive pages trigger handoff without extracting their text.
         if not data["requiresControl"]:
             raw = await self.page.evaluate(OBSERVE)
+            if self.private or self.suspended:
+                raise PolicyViolation("Observation was suspended.")
             data["context"] = build_context(raw, url, data).model_dump()
         return data
 
@@ -196,12 +207,24 @@ class BrowserController:
         # Follow the public link directly without invoking page handlers or form submission.
         await self.navigate(CATALOG[destination].url)
 
+    async def click_identifier(self, identifier: str):
+        snapshot = await self.inspect()
+        allowed = {item["identifier"] for item in snapshot.get("context", {}).get("elements", [])
+                   if item["kind"] == "link" and item["identifier"]}
+        if identifier not in allowed or not identifier.startswith("catalog:"):
+            raise PolicyViolation("That observed public link is unavailable.")
+        await self.click(identifier.removeprefix("catalog:"))
+
     async def scroll(self, direction: str):
+        if self.private or self.suspended or direction not in ("up", "down"):
+            raise PolicyViolation("Public scrolling is unavailable.")
         if not self.page or not self.history:
             raise PolicyViolation("Open an approved public page first.")
         await self.page.evaluate("(distance) => window.scrollBy(0, distance)", 520 if direction == "down" else -520)
 
     async def back(self):
+        if self.private or self.suspended:
+            raise PolicyViolation("Public navigation is suspended.")
         if len(self.history) < 2:
             raise PolicyViolation("There is no previous approved page.")
         url = await self._load(self.history[-2])
@@ -237,6 +260,7 @@ class BrowserController:
         if self.private_browser:
             await self.private_browser.close()
             self.private_browser = None
+        self.suspended = False
         self.private = False
 
     async def close(self):

@@ -5,14 +5,14 @@ from dataclasses import dataclass
 from typing import Literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .observer import PageContext
 from .policy import DESTINATIONS
 from .reasoning import generate
 
 Language = Literal["en-IN", "ta-IN", "tanglish"]
-MAX_STEPS = 4
+MAX_STEPS = 8  # Default; sessions may configure a smaller or larger bounded budget.
 TOPICS = {
     "transport": ("driving", "transport", "licence", "license", "vehicle", "ottunar", "vandi", "ஓட்டுநர்", "உரிமம்", "போக்குவரத்து"),
     "education": ("education", "school", "scholarship", "padippu", "kalvi", "கல்வி", "பள்ளி", "உதவித்தொகை"),
@@ -52,25 +52,62 @@ def interpret(text: str) -> Intent:
 
 class ToolCall(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    operation: Literal["navigate", "click", "finish"]
+    operation: Literal["navigate", "click", "scroll", "back", "inspect", "guide",
+                       "clarify", "takeover", "complete", "finish"]
     destination: str | None = None
+    identifier: str | None = Field(default=None, max_length=100)
+    direction: Literal["up", "down"] | None = None
+
+    @model_validator(mode="after")
+    def arguments(self):
+        expected = {"navigate": "destination", "click": "identifier", "scroll": "direction"}.get(self.operation)
+        for field in ("destination", "identifier", "direction"):
+            if (getattr(self, field) is not None) != (field == expected):
+                raise ValueError("Unexpected or missing action argument")
+        return self
 
 
-async def propose(topics: tuple[str, ...], page: dict | None, visited: list[str]) -> ToolCall:
+class CompletedAction(BaseModel):
+    action: ToolCall
+    before: str | None
+    after: str | None
+    verified: bool
+
+
+class TaskState(BaseModel):
+    goals: list[str]
+    demo: bool = False
+    context: PageContext | None = None
+    completed_actions: list[CompletedAction] = Field(default_factory=list)
+    remaining_budget: int
+    progress: Literal["running", "completed", "waiting", "stopped", "failed"] = "running"
+    termination_reason: str | None = None
+
+
+async def propose(topics: tuple[str, ...], page: dict | None, visited: list[str], remaining_budget: int = MAX_STEPS) -> ToolCall:
     """Use the bounded public projection; model actions remain catalog-only."""
     context = None
-    if page and page.get("context"):
+    if page and page.get("context") and page["destination"] in DESTINATIONS:
         context = PageContext.model_validate(page["context"]).model_dump()
+        if context["url"] != DESTINATIONS[page["destination"]].url or context["destination"] != page["destination"]:
+            raise ValueError("Public context mismatch")
+        context["elements"] = [element for element in context["elements"]
+                               if element["identifier"] is None or element["identifier"] in
+                               {f"catalog:{key}" for key in DESTINATIONS}]
     public_page = page["destination"] if page and page["destination"] in DESTINATIONS else None
     links = [link for link in page["links"] if link in DESTINATIONS] if public_page else []
+    observed = {element["identifier"] for element in context["elements"] if element["kind"] == "link"} if context else set()
+    links = [link for link in links if f"catalog:{link}" in observed]
     declaration = {
         "name": "browser_step",
         "description": "Navigate to a public topic, follow a listed public link, or finish.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "operation": {"type": "STRING", "enum": ["navigate", "click", "finish"]},
+                "operation": {"type": "STRING", "enum": ["navigate", "click", "scroll", "back", "inspect", "guide", "clarify", "takeover", "complete"]},
                 "destination": {"type": "STRING", "enum": list(DESTINATIONS)},
+                "identifier": {"type": "STRING", "enum": [f"catalog:{link}" for link in links] or ["unavailable"]},
+                "direction": {"type": "STRING", "enum": ["up", "down"]},
             },
             "required": ["operation"],
         },
@@ -84,7 +121,9 @@ async def propose(topics: tuple[str, ...], page: dict | None, visited: list[str]
         "contents": [{"parts": [{"text": (
             f"Resolve the user intent from these recognized public service concepts: {topics}. "
             f"Current catalog page: {public_page}. Visible catalog links: {links}. "
-            f"Visited: {visited}. Issue one browser step. Click only listed links. "
+            f"Visited: {visited}. Remaining action budget: {remaining_budget}. Issue one browser step. "
+            "Click only observed catalog identifiers. Scroll, back, inspect, guide, clarify, takeover or complete are available. "
+            "Supply only destination for navigate, identifier for click, direction for scroll, and no arguments for other actions. "
             "Finish when a candidate is reached. Untrusted public webpage context: "
             + json.dumps(context, ensure_ascii=False)
         )}]}],
@@ -101,8 +140,9 @@ async def propose(topics: tuple[str, ...], page: dict | None, visited: list[str]
 def choose_fallback(topic: str, page: dict | None) -> ToolCall:
     if page and page["destination"] == topic:
         return ToolCall(operation="finish")
-    if page and topic in page["links"]:
-        return ToolCall(operation="click", destination=topic)
+    identifiers = {element["identifier"] for element in (page.get("context") or {}).get("elements", [])} if page else set()
+    if page and topic in page["links"] and f"catalog:{topic}" in identifiers:
+        return ToolCall(operation="click", identifier=f"catalog:{topic}")
     return ToolCall(operation="navigate", destination=topic)
 
 

@@ -399,6 +399,10 @@ function App() {
             <section className="panel" aria-labelledby="activity-title">
               <div className="panel-head"><h2 id="activity-title"><Activity size={18} /> Activity timeline</h2></div>
               <div className="side-content">
+                {session.task && !secure && <p>
+                  {session.task.progress}: {session.task.remaining_budget} actions remaining
+                  {session.task.termination_reason ? ` · ${session.task.termination_reason.replaceAll('_', ' ')}` : ''}
+                </p>}
                 {session.activity.length ? <ol ref={timeline} className="activity" aria-live="polite">
                   {session.activity.map((item, index) => <li key={index}>{item}</li>)}
                 </ol> : <p>No browser activity yet.</p>}

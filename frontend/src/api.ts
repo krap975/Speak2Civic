@@ -17,7 +17,16 @@ export interface ConversationEntry {
   topic: string | null;
 }
 
+export interface TaskState {
+  goals: string[];
+  remaining_budget: number;
+  progress: 'running' | 'completed' | 'waiting' | 'stopped' | 'failed';
+  termination_reason: string | null;
+  completed_actions: { action: { operation: string }; verified: boolean }[];
+}
+
 export interface Session {
+  task?: TaskState | null;
   state: State;
   page: PageSummary | null;
   recommendation: string | null;

@@ -34,7 +34,13 @@ ACTIVITY = {
 
 
 class AgentSession:
-    def __init__(self, browser: BrowserController, desktop_enabled: bool, watch_enabled: bool = False):
+    def __init__(self, browser: BrowserController, desktop_enabled: bool, watch_enabled: bool = False,
+                 action_budget: int | None = None, task_timeout: float | None = None):
+        self.action_budget = int(os.environ.get("AGENT_ACTION_BUDGET", agent.MAX_STEPS)) if action_budget is None else action_budget
+        self.task_timeout = float(os.environ.get("AGENT_TASK_TIMEOUT_SECONDS", 120)) if task_timeout is None else task_timeout
+        if not 1 <= self.action_budget <= 32 or not 0 < self.task_timeout <= 300:
+            raise ValueError("Agent budget must be 1..32 and timeout must be >0..300 seconds")
+        self.task: agent.TaskState | None = None
         self.browser = browser
         self.desktop_enabled = desktop_enabled
         self.watch_enabled = watch_enabled
@@ -43,6 +49,7 @@ class AgentSession:
         self.watch_closed.set()
         self.private_ready = False
         self.job = None
+        self.planning_task = None
         self.cancel = asyncio.Event()
         self.handoff_pending = False
         self.conversation: list[dict] = []
@@ -61,6 +68,7 @@ class AgentSession:
 
     def status(self):
         return {
+            "task": self.task.model_dump() if self.task else None,
             "state": self.state,
             "page": self.snapshot,
             "recommendation": self.recommendation,
@@ -98,7 +106,12 @@ class AgentSession:
                 elif operation == "back":
                     await self.browser.back()
 
+                if self.handoff_pending:
+                    return self.status()
+                self._require_public()
                 snapshot = await self.browser.inspect()
+                if self.handoff_pending:
+                    return self.status()
                 if snapshot["requiresControl"]:
                     await self._take_control(snapshot["destination"])
                     return self.status()
@@ -106,11 +119,21 @@ class AgentSession:
                 if operation == "guide":
                     links = [key for key in snapshot["links"] if key in DESTINATIONS and key != snapshot["destination"]]
                     self._require_public()
-                    self.recommendation = await recommend(links) or next(iter(links), None)
+                    self.planning_task = asyncio.create_task(recommend(links))
+                    try:
+                        self.recommendation = await self.planning_task or next(iter(links), None)
+                    except asyncio.CancelledError:
+                        if not self.handoff_pending:
+                            raise
+                        return self.status()
+                    finally:
+                        self.planning_task = None
                 self.state = State.COMPLETED
                 self._record(ACTIVITY[operation])
                 return self.status()
             except (PolicyViolation, BrowserUnavailable, Error, httpx.HTTPError, TimeoutError):
+                if self.handoff_pending:
+                    return self.status()
                 # An unsuccessful handoff must still leave the assistant paused.
                 if self.state != State.PRIVATE:
                     self.state = State.ERROR
@@ -121,6 +144,11 @@ class AgentSession:
 
     async def _take_control(self, destination: str | None):
         self.state = State.PRIVATE
+        self.browser.suspended = True
+        if self.task:
+            self.task.context = None
+            self.task.progress = "waiting"
+            self.task.termination_reason = "private_takeover"
         self.snapshot = None
         self.recommendation = None
         self.desktop_stop = asyncio.Event()
@@ -133,11 +161,18 @@ class AgentSession:
 
     async def take_control(self):
         self.handoff_pending = True
+        destination = self.snapshot["destination"] if self.snapshot else None
+        self.snapshot = None
+        if self.task:
+            self.task.context = None
+        self.watch_stop.set()
+        self.browser.suspended = True
         self.cancel.set()
+        if self.planning_task:
+            self.planning_task.cancel()
         try:
             async with self.lock:
                 if self.state != State.PRIVATE:
-                    destination = self.snapshot["destination"] if self.snapshot else None
                     await self._take_control(destination)
                 return self.status()
         finally:
@@ -174,6 +209,8 @@ class AgentSession:
             self.cancel = asyncio.Event()
             self.recommendation = None
             self._say("user", "demo" if demo else "request", intent.topics[0] if intent.topics else None)
+            self.task = agent.TaskState(goals=list(intent.topics) if not demo else ["demo-signin"],
+                                        demo=demo, remaining_budget=self.action_budget)
             self.state = State.RUNNING
             self.job = asyncio.create_task(self._run_agent(intent.topics, demo))
             return self.status()
@@ -185,7 +222,8 @@ class AgentSession:
 
     async def _next_model_step(self, topics, visited):
         self._require_public()
-        model = asyncio.create_task(agent.propose(topics, self.snapshot, visited))
+        model = asyncio.create_task(agent.propose(topics, self.snapshot, visited,
+                                                self.task.remaining_budget if self.task else self.action_budget))
         stop = asyncio.create_task(self.cancel.wait())
         try:
             await asyncio.wait((model, stop), return_when=asyncio.FIRST_COMPLETED)
@@ -198,87 +236,187 @@ class AgentSession:
                     task.cancel()
             await asyncio.gather(model, stop, return_exceptions=True)
 
+    def _end_task(self, reason: str, progress: str = "failed"):
+        self.task.termination_reason = reason
+        self.task.progress = progress
+        self.state = State.COMPLETED if progress == "completed" else State.IDLE if progress in ("stopped", "waiting") else State.ERROR
+        self._record(f"Task ended: {reason.replace('_', ' ')}.")
+        if progress == "completed":
+            self._say("assistant", "opened", self.snapshot["destination"])
+        elif progress == "stopped":
+            self._say("assistant", "stopped")
+        elif progress == "failed":
+            self._say("assistant", "failed")
+
+    def _update_context(self):
+        self.task.context = agent.PageContext.model_validate(self.snapshot["context"]) if self.snapshot and self.snapshot.get("context") else None
+
+    def _goal_reached(self):
+        return bool(self.snapshot and self.snapshot["destination"] in self.task.goals)
+
     async def _run_agent(self, topics: tuple[str, ...], demo: bool):
         async with self.lock:
-            visited = []
-            use_model = bool(os.environ.get("GEMINI_API_KEY")) and not demo
-            demo_path = ("demo-home", "demo-services", "demo-signin")
             try:
-                for index in range(agent.MAX_STEPS):
-                    if self.cancel.is_set():
-                        break
-                    current = self.snapshot
-                    if demo and index == len(demo_path):
-                        break
-                    goal = demo_path[index] if demo else topics[0]
-                    step = agent.choose_fallback(goal, current)
-                    if use_model and index < agent.MAX_STEPS - 1:
-                        try:
-                            proposed = await self._next_model_step(topics, visited)
-                            if proposed is None:
-                                break
-                            if self._safe_step(proposed, topics, visited):
-                                step = proposed
-                            else:
-                                use_model = False
-                        except agent.MODEL_ERRORS:
-                            self._record("Gemini unavailable. Continuing with the public catalog.")
-                            use_model = False
-                    if self.cancel.is_set():
-                        break
-                    if step.operation == "finish":
-                        if demo:
-                            continue
-                        break
-                    destination = step.destination
-                    if step.operation == "click":
-                        await self.browser.click(destination)
-                    else:
-                        await self.browser.navigate(CATALOG[destination].url)
-                    self.snapshot = await self.browser.inspect()
-                    visited.append(self.snapshot["destination"])
-                    self._record(f"Opened {CATALOG[self.snapshot['destination']].label}.")
-                    if self.cancel.is_set():
-                        break
-                    if self.snapshot["requiresControl"]:
-                        self._say("assistant", "handoff")
-                        await self._take_control(self.snapshot["destination"])
-                        return
-                    if not demo and self.snapshot["destination"] in topics:
-                        break
-                    if demo:
-                        # Give the user time to see each page in the read-only desktop.
-                        try:
-                            await asyncio.wait_for(self.cancel.wait(), timeout=0.55)
-                        except TimeoutError:
-                            pass
-                if self.cancel.is_set():
-                    self.state = State.IDLE
-                    self._say("assistant", "stopped")
-                    self._record("Assistant run stopped.")
-                elif self.snapshot and (demo or self.snapshot["destination"] in topics):
-                    self.state = State.COMPLETED
-                    self._say("assistant", "opened", self.snapshot["destination"])
-                else:
-                    self.state = State.ERROR
-                    self._say("assistant", "failed")
-                    self._record("No requested destination was reached.")
-            except (PolicyViolation, BrowserUnavailable, Error, httpx.HTTPError, TimeoutError):
+                async with asyncio.timeout(self.task_timeout):
+                    await self._execution_loop(topics, demo)
+            except TimeoutError:
+                self.snapshot = None
+                self.task.context = None
                 if self.state != State.PRIVATE:
-                    self.state = State.ERROR
-                    self.snapshot = None
-                self._say("assistant", "failed")
-                self._record("The assistant could not complete this run.")
+                    self._end_task("timeout")
+                else:
+                    self._record("Private browser startup timed out; assistant remains paused.")
+            except PrivateMode:
+                self._end_task("private_takeover", "waiting")
+            except (PolicyViolation, BrowserUnavailable, Error, httpx.HTTPError, ValueError):
+                self.snapshot = None
+                self.task.context = None
+                if self.handoff_pending:
+                    self._end_task("private_takeover", "waiting")
+                elif self.state != State.PRIVATE:
+                    self._end_task("browser_error")
+                else:
+                    self._record("Private browser could not start; assistant remains paused.")
+
+    async def _execution_loop(self, topics, demo):
+        visited = []
+        seen = set()
+        use_model = bool(os.environ.get("GEMINI_API_KEY")) and not demo
+        demo_path = ("demo-home", "demo-services", "demo-signin")
+        # Re-observe an existing page rather than trusting a previous task's snapshot.
+        if (self.snapshot or getattr(self.browser, "page", None) is not None) and not self.cancel.is_set():
+            self._require_public()
+            observed = await self.browser.inspect()
+            if self.cancel.is_set():
+                self._end_task("private_takeover" if self.handoff_pending else "cancelled", "waiting" if self.handoff_pending else "stopped")
+                return
+            self.snapshot = observed
+            self._update_context()
+            visited.append(self.snapshot["destination"])
+        while True:
+            if self.cancel.is_set():
+                self._end_task("private_takeover" if self.handoff_pending else "cancelled", "waiting" if self.handoff_pending else "stopped")
+                return
+            self._require_public()
+            if not self.task.remaining_budget:
+                self._end_task("action_budget_exhausted")
+                return
+            if self.snapshot and self.snapshot["requiresControl"]:
+                self._say("assistant", "handoff")
+                await self._take_control(self.snapshot["destination"])
+                return
+            if self._goal_reached():
+                self._end_task("goal_reached", "completed")
+                return
+            current = self.snapshot
+            goal = demo_path[min(len(visited), 2)] if demo else topics[0]
+            step = agent.choose_fallback(goal, current)
+            if use_model and self.task.remaining_budget > 1:
+                try:
+                    proposed = await self._next_model_step(topics, visited)
+                    if proposed is None:
+                        continue
+                    if self._safe_step(proposed, topics, []):
+                        step = proposed
+                    else:
+                        use_model = False
+                        self._record("Rejected unsafe model action; using the public catalog.")
+                except agent.MODEL_ERRORS:
+                    use_model = False
+                    self._record("Gemini unavailable. Continuing with the public catalog.")
+            if self.cancel.is_set():
+                continue
+            self._require_public()
+            before = current["destination"] if current else None
+            fingerprint = (before, current.get("scrollPercent") if current else None,
+                           step.model_dump_json())
+            if fingerprint in seen:
+                self._end_task("repeated_action")
+                return
+            seen.add(fingerprint)
+            target = step.destination if step.operation == "navigate" else step.identifier.removeprefix("catalog:") if step.operation == "click" else None
+            if target and target in visited:
+                self._end_task("navigation_loop")
+                return
+            self.task.remaining_budget -= 1
+            self._record(f"Step {self.action_budget - self.task.remaining_budget}: {step.operation}; {self.task.remaining_budget} actions remaining.")
+            if step.operation == "takeover":
+                self.task.completed_actions.append(agent.CompletedAction(action=step, before=before, after=None, verified=True))
+                await self._take_control(before)
+                return
+            if step.operation == "clarify":
+                self.task.completed_actions.append(agent.CompletedAction(action=step, before=before, after=before, verified=True))
+                self._record("Please choose a specific public service topic to continue.")
+                self._end_task("clarification_required", "waiting")
+                return
+            if step.operation in ("finish", "complete"):
+                # A model assertion is never evidence of completion.
+                self._end_task("goal_reached" if self._goal_reached() else "unverified_completion",
+                               "completed" if self._goal_reached() else "failed")
+                return
+            if step.operation == "navigate":
+                await self.browser.navigate(CATALOG[target].url)
+            elif step.operation == "click":
+                await self.browser.click_identifier(step.identifier)
+            elif step.operation == "scroll":
+                await self.browser.scroll(step.direction)
+            elif step.operation == "back":
+                await self.browser.back()
+            # Drain an issued browser operation, but never observe after a stop or takeover request.
+            if self.cancel.is_set():
+                continue
+            self._require_public()
+            self.snapshot = await self.browser.inspect()
+            if self.cancel.is_set():
+                self.snapshot = None
+                self.task.context = None
+                continue
+            self._update_context()
+            after = self.snapshot["destination"]
+            verified = (after == target or self._goal_reached()) if target else True
+            if step.operation == "scroll":
+                verified = before == after and current["scrollPercent"] != self.snapshot["scrollPercent"]
+            elif step.operation == "back":
+                verified = before != after
+            self.task.completed_actions.append(agent.CompletedAction(action=step, before=before, after=after, verified=verified))
+            navigation_loop = step.operation in ("navigate", "click", "back") and after in visited
+            if step.operation in ("navigate", "click", "back"):
+                visited.append(after)
+                self._record(f"Opened {CATALOG[after].label}.")
+            if step.operation == "guide":
+                self._record("Use the public service links; request private control for forms or sign-in.")
+            if self.snapshot["requiresControl"]:
+                self._say("assistant", "handoff")
+                await self._take_control(after)
+                return
+            if navigation_loop:
+                self._end_task("navigation_loop")
+                return
+            if not verified:
+                self._end_task("no_progress")
+                return
+            if self._goal_reached():
+                self._end_task("goal_reached", "completed")
+                return
+            if demo:
+                try:
+                    await asyncio.wait_for(self.cancel.wait(), timeout=0.55)
+                except TimeoutError:
+                    pass
 
     def _safe_step(self, step: agent.ToolCall, topics: tuple[str, ...], visited: list[str]) -> bool:
         page = self.snapshot
-        if step.operation == "finish":
-            return step.destination is None and bool(page and page["destination"] in topics)
-        if step.destination not in DESTINATIONS or step.destination in visited:
-            return False
+        if step.operation in ("finish", "complete", "clarify", "takeover"):
+            return True
+        if step.operation in ("scroll", "inspect", "guide"):
+            return bool(page)
+        if step.operation == "back":
+            return bool(page and page["canGoBack"])
         if step.operation == "click":
-            return bool(page and step.destination in page["links"])
-        return step.destination in (*topics, "india", "services", "categories")
+            identifiers = [item["identifier"] for item in (page.get("context") or {}).get("elements", []) if item["kind"] == "link"] if page else []
+            return bool(step.identifier in identifiers and step.identifier.startswith("catalog:")
+                        and step.identifier[8:] in DESTINATIONS and step.identifier[8:] in page["links"])
+        return step.destination in DESTINATIONS and step.destination not in visited and step.destination in (*topics, "india", "services", "categories")
 
     async def shutdown(self):
         self.cancel.set()
