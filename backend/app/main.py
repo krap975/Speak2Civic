@@ -28,7 +28,7 @@ class Action(BaseModel):
 class AgentRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     text: str = Field(default="", max_length=350)
-    language: Language = "en-IN"
+    language: Language | None = None
     demo: StrictBool = False
 
 
@@ -110,7 +110,7 @@ def create_app(browser=None, desktop_url: str | None = None, watch_url: str | No
 
     @app.post("/api/agent/run", status_code=202)
     async def run_agent(request: AgentRequest):
-        return await session.start_agent(request.text, request.demo)
+        return await session.converse(request.text, request.language, request.demo)
 
     @app.post("/api/agent/stop")
     async def stop_agent():

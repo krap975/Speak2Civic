@@ -15,6 +15,9 @@ export interface ConversationEntry {
   role: 'assistant' | 'user';
   message: string;
   topic: string | null;
+  text?: string;
+  language?: Language;
+  sources?: { url: string; label: string }[];
 }
 
 export interface TaskState {
@@ -25,7 +28,17 @@ export interface TaskState {
   completed_actions: { action: { operation: string }; verified: boolean }[];
 }
 
+export interface ConversationMemory {
+  current_goal: string | null;
+  selected_service: string | null;
+  state: 'Tamil Nadu' | null;
+  language: Language;
+  pending_question: 'service' | 'state' | null;
+  task_status: string;
+}
+
 export interface Session {
+  memory?: ConversationMemory;
   task?: TaskState | null;
   state: State;
   page: PageSummary | null;

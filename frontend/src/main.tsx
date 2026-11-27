@@ -54,6 +54,7 @@ function App() {
   const [text, setText] = useState('');
   const [voiceOn, setVoiceOn] = useState(false);
   const [listening, setListening] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
   const [ready, setReady] = useState(false);
   const [pending, setPending] = useState(false);
   const [privacyPending, setPrivacyPending] = useState(false);
@@ -79,6 +80,7 @@ function App() {
     instance?.abort();
     window.speechSynthesis?.cancel();
     setListening(false);
+    setSpeaking(false);
   }
 
   function accept(next: Session) {
@@ -87,6 +89,7 @@ function App() {
       setText('');
     }
     latest.current = next;
+    if (next.memory) setLanguage(next.memory.language);
     setSession(next);
   }
 
@@ -126,7 +129,11 @@ function App() {
       clearTimeout(timer);
       privacyChannel?.close();
       channel.current = null;
-      recognition.current?.abort();
+      voiceEpoch.current += 1;
+      const instance = recognition.current;
+      recognition.current = null;
+      instance?.abort();
+      window.speechSynthesis?.cancel();
     };
   }, []);
 
@@ -134,17 +141,21 @@ function App() {
   const spokenReply = useRef<number | null>(null);
 
   function message(entry: ConversationEntry) {
-    return (replies[language][entry.message] ?? entry.message)
+    return (entry.text ?? replies[language][entry.message] ?? ({ next: 'What should I do next?', documents: 'What documents do I need?', explain: 'Explain this page.', back: 'Go back.', continue: 'Continue.', preference: 'Tamil Nadu.', language: 'Change response language.', stop: 'Stop.', clarify: 'Help me choose a public service.', new_task: 'Find public information about {topic}.', clarification: 'Choose {topic}.' } as Record<string, string>)[entry.message] ?? entry.message)
       .replace('{topic}', entry.topic ? catalog[entry.topic] ?? 'public services' : 'public services');
   }
 
   useEffect(() => {
-    if (!lastReply || lastReply.role !== 'assistant') return;
-    // Polls deserialize new objects. Only announce an actually new conversation turn.
+    if (!lastReply || lastReply.role !== 'assistant' || !voiceOn || secure || busy || listening) return;
     if (spokenReply.current === lastReply.id) return;
     spokenReply.current = lastReply.id;
-    if (voiceOn && !secure && !busy) speak(message(lastReply), language);
-  }, [lastReply, voiceOn, secure, busy, language]);
+    stopAudio();
+    const epoch = voiceEpoch.current;
+    setSpeaking(true);
+    speak(message(lastReply), lastReply.language ?? language, () => {
+      if (voiceEpoch.current === epoch) setSpeaking(false);
+    });
+  }, [lastReply, voiceOn, secure, busy, listening, language]);
 
   useEffect(() => {
     for (const list of [conversation.current, timeline.current]) {
@@ -185,7 +196,7 @@ function App() {
 
   function run(utterance: string, demo = false) {
     if ((!demo && !utterance.trim()) || commandPending.current || transition.current ||
-        latest.current.state === 'PRIVATE' || latest.current.state === 'RUNNING') return;
+        latest.current.state === 'PRIVATE') return;
     stopAudio();
     channel.current?.postMessage('pause audio');
     setText('');
@@ -207,6 +218,8 @@ function App() {
   async function listen() {
     if (listening) { stopAudio(); return; }
     if (secure || busy || !ready || performance.now() < peerAudioPause.current) return;
+    stopAudio();
+    channel.current?.postMessage('pause audio');
     const Constructor = recognitionConstructor();
     if (!Constructor) { setError('On-device speech input is unavailable. Type your request below.'); return; }
     const instance = new Constructor();
@@ -215,6 +228,9 @@ function App() {
       return;
     }
     const epoch = ++voiceEpoch.current;
+    // Explicit activation only. Allow cancelled speech to drain before opening the mic.
+    await new Promise(resolve => setTimeout(resolve, 200));
+    if (voiceEpoch.current !== epoch || window.speechSynthesis?.speaking) return;
     instance.lang = speechLocale(language);
     instance.processLocally = true;
     instance.continuous = false;
@@ -253,6 +269,10 @@ function App() {
         }
       };
       window.speechSynthesis?.cancel();
+      setSpeaking(false);
+      await new Promise(resolve => setTimeout(resolve, 200));
+      if (voiceEpoch.current !== epoch || transition.current || latest.current.state === 'PRIVATE' ||
+          latest.current.state === 'RUNNING' || window.speechSynthesis?.speaking) return;
       instance.start();
       setListening(true);
     } catch {
@@ -267,6 +287,8 @@ function App() {
   const publicPage = !secure ? session.page : null;
   const isDemo = publicPage?.destination.startsWith('demo-');
   const canRun = ready && !secure && !busy;
+  const canChat = ready && !secure && !pending;
+  const voiceState = secure ? 'Paused' : listening ? 'Listening' : busy ? 'Processing' : speaking ? 'Speaking' : 'Ready for a follow-up';
 
   return (
     <div className="shell">
@@ -295,7 +317,7 @@ function App() {
                 ) : (
                   <>
                     <button className="secondary compact" disabled={!session.agentActive || secure}
-                      onClick={() => void update('agent/stop', {}, false)}><Square size={15} /> Stop</button>
+                      onClick={() => { stopAudio(); void update('agent/stop', {}, false); }}><Square size={15} /> Stop</button>
                     <button className="secondary compact" disabled={!ready || privacyPending}
                       onClick={() => void privacy(true)}><LockKeyhole size={16} /> Take Control</button>
                   </>
@@ -360,7 +382,12 @@ function App() {
               <div className="side-content">
                 <div className="voice-controls">
                   <select aria-label="Assistant language" value={language} disabled={secure}
-                    onChange={event => { stopAudio(); setLanguage(event.target.value as Language); }}>
+                    onChange={event => {
+                      stopAudio();
+                      const choice = event.target.value as Language;
+                      setLanguage(choice);
+                      void update('agent/run', { text: choice === 'ta-IN' ? 'Explain in Tamil' : choice === 'tanglish' ? 'Explain in Tanglish' : 'Explain in English', language: choice });
+                    }}>
                     <option value="en-IN">English</option><option value="ta-IN">தமிழ்</option>
                     <option value="tanglish">Tanglish</option>
                   </select>
@@ -370,10 +397,25 @@ function App() {
                       setVoiceOn(!voiceOn);
                     }}><Volume2 size={17} /> {voiceOn ? 'Voice on' : 'Voice off'}</button>
                 </div>
+                <p role="status" aria-label="Voice interaction state">{voiceState}</p>
+                {session.memory?.selected_service && !secure && <p>
+                  {catalog[session.memory.selected_service] ?? 'Public service'}
+                  {session.memory.state ? ` · ${session.memory.state}` : ''}
+                </p>}
+                <button className="secondary compact" disabled={secure || (!speaking && !listening && !busy)}
+                  onClick={() => { stopAudio(); if (busy) void update('agent/stop', {}, false); }}>
+                  <Square size={15} /> Interrupt
+                </button>
+                {session.memory?.pending_question && !secure && <p role="status">
+                  {session.memory.pending_question === 'service' ? replies[language].unsupported : language === 'ta-IN' ? 'எந்த மாநிலம்?' : language === 'tanglish' ? 'Endha state?' : 'Which state?'}
+                </p>}
                 <ol ref={conversation} className="conversation" aria-label="Conversation history" aria-live="polite">
                   {session.conversation.map((entry) => (
                     <li className={entry.role} key={entry.id}><strong>{entry.role === 'user' ? 'You' : 'Assistant'}</strong>
-                      <span lang={speechLocale(language)}>{message(entry)}</span></li>
+                      <span lang={speechLocale(entry.language ?? language)}>{message(entry)}</span>
+                      {!secure && entry.sources?.map(source => <a key={source.url} href={source.url}
+                        target="_blank" rel="noopener noreferrer">{source.label}</a>)}
+                    </li>
                   ))}
                 </ol>
                 {!session.conversation.length && <p lang={speechLocale(language)}>{replies[language].ready}</p>}
@@ -381,12 +423,12 @@ function App() {
                   <label htmlFor="request">Ask about a public service</label>
                   <input id="request" type="text" value={text} maxLength={350} autoComplete="off"
                     placeholder="Where can I find driving licence information?"
-                    disabled={!canRun} onChange={event => setText(event.target.value)} />
+                    disabled={!canChat} onChange={event => setText(event.target.value)} />
                   <div className="button-row">
                     <button type="button" className="secondary compact" aria-pressed={listening}
                       disabled={!canRun} onClick={() => void listen()}>
                       <Mic size={17} /> {listening ? 'Stop listening' : 'Speak'}</button>
-                    <button className="primary compact" disabled={!canRun || !text.trim()}
+                    <button className="primary compact" disabled={!canChat || !text.trim()}
                       type="submit">Send <ArrowRight size={16} /></button>
                   </div>
                 </form>

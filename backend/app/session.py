@@ -5,7 +5,7 @@ from enum import StrEnum
 import httpx
 from playwright.async_api import Error
 
-from . import agent
+from . import agent, conversation
 from .browser import BrowserController, BrowserUnavailable
 from .policy import CATALOG, DESTINATIONS, PolicyViolation
 from .reasoning import recommend
@@ -40,6 +40,8 @@ class AgentSession:
         self.task_timeout = float(os.environ.get("AGENT_TASK_TIMEOUT_SECONDS", 120)) if task_timeout is None else task_timeout
         if not 1 <= self.action_budget <= 32 or not 0 < self.task_timeout <= 300:
             raise ValueError("Agent budget must be 1..32 and timeout must be >0..300 seconds")
+        self.memory = conversation.Memory()
+        self._remembered_actions = 0
         self.task: agent.TaskState | None = None
         self.browser = browser
         self.desktop_enabled = desktop_enabled
@@ -66,8 +68,29 @@ class AgentSession:
     def _record(self, message: str):
         self.activity = [*self.activity[-19:], message]
 
+    def _sync_memory(self):
+        public = self.state != State.PRIVATE and not self.handoff_pending
+        self.memory.public_context = agent.PageContext.model_validate(self.snapshot["context"]) if public and self.snapshot and self.snapshot.get("context") else None
+        if self.task:
+            fresh = self.task.completed_actions[self._remembered_actions:]
+            self.memory.completed_steps = [*self.memory.completed_steps, *fresh][-32:]
+            self._remembered_actions = len(self.task.completed_actions)
+            self.memory.task_status = self.task.progress
+        else:
+            self.memory.task_status = self.state.lower()
+        if self.state == State.RUNNING:
+            self.memory.task_status = "running"
+        elif self.state == State.ERROR:
+            self.memory.task_status = "failed"
+        if not public:
+            self.memory.public_context = None
+            self.memory.pending_question = None
+            self.memory.task_status = "private"
+
     def status(self):
+        self._sync_memory()
         return {
+            "memory": self.memory.model_dump(),
             "task": self.task.model_dump() if self.task else None,
             "state": self.state,
             "page": self.snapshot,
@@ -96,6 +119,7 @@ class AgentSession:
                 raise PolicyViolation("Stop or finish the current assistant run first.")
             self.state = State.RUNNING
             self.recommendation = None
+            before = self.snapshot["destination"] if self.snapshot else None
             try:
                 if operation == "navigate":
                     await self.browser.navigate(CATALOG[target].url)
@@ -116,6 +140,16 @@ class AgentSession:
                     await self._take_control(snapshot["destination"])
                     return self.status()
                 self.snapshot = snapshot
+                if operation in ("navigate", "click"):
+                    self.memory.current_goal = target
+                    self.memory.selected_service = target
+                    self.memory.pending_question = None
+                    self.task = None
+                    self._remembered_actions = 0
+                    self.memory.completed_steps = [agent.CompletedAction(
+                        action=agent.ToolCall(operation="navigate", destination=target) if operation == "navigate" else
+                               agent.ToolCall(operation="click", identifier=f"catalog:{target}"),
+                        before=before, after=snapshot["destination"], verified=snapshot["destination"] == target)]
                 if operation == "guide":
                     links = [key for key in snapshot["links"] if key in DESTINATIONS and key != snapshot["destination"]]
                     self._require_public()
@@ -123,8 +157,10 @@ class AgentSession:
                     try:
                         self.recommendation = await self.planning_task or next(iter(links), None)
                     except asyncio.CancelledError:
-                        if not self.handoff_pending:
+                        if not self.handoff_pending and not self.cancel.is_set():
                             raise
+                        if not self.handoff_pending:
+                            self.state = State.IDLE
                         return self.status()
                     finally:
                         self.planning_task = None
@@ -193,6 +229,110 @@ class AgentSession:
             "id": self.turn, "role": role, "message": message, "topic": topic,
         }]
 
+    def _respond(self, code: str):
+        language = self.memory.language
+        self._say("assistant", code)
+        self.conversation[-1].update(text=conversation.MESSAGES[language][code], sources=[], language=language)
+        if code == "preference":
+            destination = DESTINATIONS["tamil-nadu"]
+            self.conversation[-1]["sources"] = [{"url": destination.url, "label": destination.label}]
+
+    async def converse(self, text: str, language: agent.Language | None = None, demo: bool = False):
+        self._require_public()
+        turn = conversation.classify(text, self.memory)
+        if language is not None:
+            self.memory.language = language
+        if turn.language:
+            self.memory.language = turn.language
+        self.memory.last_turn = turn.kind
+        if demo:
+            return await self.start_agent("", True)
+        if turn.kind == "sensitive":
+            self._respond("sensitive")
+            return self.status()
+        self._say("user", turn.kind, turn.topic)
+        if turn.kind == "stop":
+            await self.stop_agent()
+            self._respond("stopped")
+            return self.status()
+        active = self.job and not self.job.done()
+        if turn.kind in ("new_task", "clarification"):
+            if self.planning_task:
+                self.cancel.set()
+                self.planning_task.cancel()
+            if active:
+                self.cancel.set()
+                await self.job
+            self._require_public()
+            # Pass only a recognized catalog label into the existing task loop.
+            return await self.start_agent(turn.topic.replace("-", " "), False)
+        if turn.kind in ("preference", "clarification_state"):
+            self.memory.state = "Tamil Nadu"
+            self.memory.pending_question = None if self.memory.current_goal else "service"
+            self._respond("preference")
+            if turn.kind == "clarification_state" and self.memory.current_goal and not active:
+                return await self.start_agent(self.memory.current_goal.replace("-", " "), False)
+            if self.memory.pending_question:
+                self._respond("service")
+            return self.status()
+        if turn.kind in ("ask_state", "clarify"):
+            if turn.topic:
+                self.memory.current_goal = turn.topic
+                self.memory.selected_service = turn.topic
+            self.memory.pending_question = "state" if turn.kind == "ask_state" else "service"
+            self._respond(self.memory.pending_question)
+            return self.status()
+        if active:
+            self._respond("busy")
+            return self.status()
+        if turn.kind == "continue" and self.memory.current_goal and self.task and self.task.progress != "completed":
+            return await self.start_agent(self.memory.current_goal.replace("-", " "), self.memory.current_goal.startswith("demo-"))
+        if turn.kind == "back":
+            if not self.snapshot or not self.snapshot["canGoBack"]:
+                self._respond("unverified")
+                return self.status()
+            before = self.snapshot["destination"]
+            await self.execute("back")
+            self._require_public()
+            if self.snapshot:
+                self.memory.completed_steps = [*self.memory.completed_steps, agent.CompletedAction(
+                    action=agent.ToolCall(operation="back"), before=before,
+                    after=self.snapshot["destination"], verified=before != self.snapshot["destination"])][-32:]
+        async with self.lock:
+            self._require_public()
+            self.cancel = asyncio.Event()
+            if self.snapshot or getattr(self.browser, "page", None) is not None:
+                observed = await self.browser.inspect()
+                if self.handoff_pending or self.cancel.is_set():
+                    return self.status()
+                if observed["requiresControl"]:
+                    self._say("assistant", "handoff")
+                    await self._take_control(observed["destination"])
+                    return self.status()
+                self.snapshot = observed
+            self._sync_memory()
+            kind = "explain" if turn.kind == "language" else "next" if turn.kind == "back" else turn.kind
+            self.planning_task = asyncio.create_task(conversation.guidance(
+                kind, self.memory.public_context, self.memory.language, self.memory.current_goal,
+                bool(os.environ.get("GEMINI_API_KEY"))))
+            try:
+                reply = await self.planning_task
+            except asyncio.CancelledError:
+                if self.handoff_pending:
+                    return self.status()
+                if not self.cancel.is_set():
+                    raise
+                self._respond("stopped")
+                return self.status()
+            finally:
+                self.planning_task = None
+            self._require_public()
+            if not self.cancel.is_set():
+                self._say("assistant", "guidance")
+                self.conversation[-1].update(reply)
+                self._record("Answered using the current public page; no navigation restarted.")
+            return self.status()
+
     async def start_agent(self, text: str, demo: bool):
         self._require_public()
         async with self.lock:
@@ -209,6 +349,11 @@ class AgentSession:
             self.cancel = asyncio.Event()
             self.recommendation = None
             self._say("user", "demo" if demo else "request", intent.topics[0] if intent.topics else None)
+            self.memory.current_goal = intent.topics[0] if intent.topics else "demo-signin"
+            self.memory.selected_service = self.memory.current_goal
+            self.memory.pending_question = None
+            self.memory.completed_steps = []
+            self._remembered_actions = 0
             self.task = agent.TaskState(goals=list(intent.topics) if not demo else ["demo-signin"],
                                         demo=demo, remaining_budget=self.action_budget)
             self.state = State.RUNNING
@@ -218,6 +363,8 @@ class AgentSession:
     async def stop_agent(self):
         self._require_public()
         self.cancel.set()
+        if self.planning_task:
+            self.planning_task.cancel()
         return self.status()
 
     async def _next_model_step(self, topics, visited):
@@ -237,6 +384,8 @@ class AgentSession:
             await asyncio.gather(model, stop, return_exceptions=True)
 
     def _end_task(self, reason: str, progress: str = "failed"):
+        if reason == "clarification_required":
+            self.memory.pending_question = "service"
         self.task.termination_reason = reason
         self.task.progress = progress
         self.state = State.COMPLETED if progress == "completed" else State.IDLE if progress in ("stopped", "waiting") else State.ERROR

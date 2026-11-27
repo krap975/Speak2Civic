@@ -32,11 +32,13 @@ export function speechLocale(language: Language) {
   return language === 'ta-IN' ? 'ta-IN' : 'en-IN';
 }
 
-export function speak(text: string, language: Language) {
-  if (!('speechSynthesis' in window)) return;
+export function speak(text: string, language: Language, onFinish: () => void = () => {}) {
+  if (!('speechSynthesis' in window)) { onFinish(); return; }
   const lang = speechLocale(language);
   const utterance = new SpeechSynthesisUtterance(text);
   utterance.lang = lang;
+  utterance.onend = onFinish;
+  utterance.onerror = onFinish;
   const local = window.speechSynthesis.getVoices().find(voice =>
     voice.localService && voice.lang.split('-')[0] === lang.split('-')[0],
   );
