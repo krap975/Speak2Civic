@@ -78,3 +78,17 @@ select { border-radius: 9px; min-width: 0; padding: 9px; }
   .browser-tools select { flex-basis: 40%; }
   .panel-head { padding-inline: 12px; }
 }
+
+.button-row { @apply flex flex-wrap items-center gap-2; }
+.summary-compact { min-height: auto; }
+.mode { font-size: .76rem; color: var(--muted); }
+.conversation { @apply grid gap-2; max-height: 230px; overflow: auto; }
+.conversation:empty { display: none; }
+.conversation li { @apply grid gap-1 rounded-xl; padding: 9px 12px; background: #eaf0e6; }
+.conversation li.user { background: #f2ebd9; }
+.conversation strong { color: var(--forest); font-size: .76rem; }
+.composer { @apply grid gap-2; }
+.composer label { color: var(--ink); font-weight: 650; font-size: .85rem; }
+.composer input { width: 100%; border-radius: 9px; padding: 9px; border: 1px solid #d6dfd4; background: white; color: var(--ink); }
+.composer input:focus-visible { outline: 3px solid #a66623; outline-offset: 2px; }
+.composer input:disabled { opacity: .48; }

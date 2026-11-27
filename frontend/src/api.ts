@@ -9,12 +9,25 @@ export interface PageSummary {
   canGoBack: boolean;
 }
 
+export type Language = 'en-IN' | 'ta-IN' | 'tanglish';
+export interface ConversationEntry {
+  id: number;
+  role: 'assistant' | 'user';
+  message: string;
+  topic: string | null;
+}
+
 export interface Session {
   state: State;
   page: PageSummary | null;
   recommendation: string | null;
   activity: string[];
   desktopAvailable: boolean;
+  desktopReady: boolean;
+  watchAvailable: boolean;
+  agentActive: boolean;
+  geminiConfigured: boolean;
+  conversation: ConversationEntry[];
 }
 
 export async function request<T>(path: string, data?: object): Promise<T> {

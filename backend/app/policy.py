@@ -1,6 +1,8 @@
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from .demo import DEMO_HOME, DEMO_SERVICES, DEMO_SIGNIN
+
 
 @dataclass(frozen=True)
 class Destination:
@@ -20,6 +22,13 @@ DESTINATIONS = {
     "helplines": Destination("Public helplines", f"{INDIA}/directory/helpline"),
     "tamil-nadu": Destination("Tamil Nadu Government", "https://www.tn.gov.in/"),
 }
+
+DEMO_DESTINATIONS = {
+    "demo-home": Destination("Practice portal", DEMO_HOME),
+    "demo-services": Destination("Practice services directory", DEMO_SERVICES),
+    "demo-signin": Destination("Practice sign-in", DEMO_SIGNIN),
+}
+CATALOG = DESTINATIONS | DEMO_DESTINATIONS
 
 APPROVED_HOSTS = frozenset(urlsplit(item.url).hostname for item in DESTINATIONS.values())
 APPROVED_URLS = frozenset(item.url for item in DESTINATIONS.values())

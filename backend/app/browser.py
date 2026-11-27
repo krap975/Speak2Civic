@@ -5,7 +5,8 @@ from urllib.parse import urljoin
 import httpx
 from playwright.async_api import BrowserContext, Error, Page, Route, async_playwright
 
-from .policy import DESTINATIONS, PolicyViolation, approved_url
+from .demo import DOCUMENTS, PRIVATE_SIGNIN
+from .policy import CATALOG, DEMO_DESTINATIONS, PolicyViolation, approved_url
 
 MAX_DOCUMENT_BYTES = 6 * 1024 * 1024
 MAX_REDIRECTS = 4
@@ -41,6 +42,7 @@ class BrowserController:
         self.transport = transport
         self.playwright = None
         self.browser = None
+        self.private_browser = None
         self.context: BrowserContext | None = None
         self.page: Page | None = None
         self.history: list[str] = []
@@ -48,24 +50,36 @@ class BrowserController:
         self._requested_url: str | None = None
         self._document: tuple[str, bytes] | None = None
 
-    async def _start_browser(self):
-        if self.browser and self.browser.is_connected():
-            return
-        await self.close()
-        self.playwright = await async_playwright().start()
+    async def _launch(self, display: str | None):
+        if self.playwright is None:
+            self.playwright = await async_playwright().start()
+        # Do not inherit application secrets into browser processes.
+        child_env = {
+            key: os.environ[key] for key in
+            ("HOME", "PATH", "LANG", "LC_ALL", "XAUTHORITY", "XDG_RUNTIME_DIR", "LD_LIBRARY_PATH")
+            if key in os.environ
+        }
+        if display:
+            child_env["DISPLAY"] = display
         try:
-            self.browser = await self.playwright.chromium.launch(
-                headless=not bool(os.environ.get("DISPLAY")),
+            return await self.playwright.chromium.launch(
+                headless=not bool(display),
                 executable_path=os.environ.get("CHROMIUM_EXECUTABLE") or None,
-                args=["--no-first-run", "--disable-background-networking", "--disable-sync"],
+                env=child_env,
+                args=["--no-first-run", "--disable-background-networking", "--disable-sync",
+                      "--window-position=0,0", "--window-size=1280,800"],
             )
         except Error:
-            await self.close()
             raise BrowserUnavailable("Chromium could not start.") from None
 
+    async def _start_browser(self):
+        if not self.browser or not self.browser.is_connected():
+            self.browser = await self._launch(os.environ.get("DISPLAY"))
+
     async def _agent_page(self) -> Page:
-        if self.page is not None:
+        if self.page is not None and not self.page.is_closed():
             return self.page
+        await self._close_context()
         await self._start_browser()
         self.context = await self.browser.new_context(
             java_script_enabled=False, service_workers="block", accept_downloads=False,
@@ -133,7 +147,10 @@ class BrowserController:
             raise PolicyViolation("The assistant cannot open pages during private control.")
         try:
             async with asyncio.timeout(12):
-                url, content_type, body = await self._fetch_document(url)
+                if url in DOCUMENTS:
+                    content_type, body = "text/html; charset=utf-8", DOCUMENTS[url].encode()
+                else:
+                    url, content_type, body = await self._fetch_document(url)
             page = await self._agent_page()
             self._requested_url = url
             self._document = (content_type, body)
@@ -153,11 +170,13 @@ class BrowserController:
     async def inspect(self) -> dict:
         if not self.page or not self.history:
             raise PolicyViolation("Open an approved public page first.")
-        url = approved_url(self.page.url)
+        url = self.page.url
+        if url not in DOCUMENTS:
+            approved_url(url)
         data = await self.page.evaluate(
-            INSPECT, [[key, item.url] for key, item in DESTINATIONS.items()],
+            INSPECT, [[key, item.url] for key, item in CATALOG.items()],
         )
-        data["destination"] = next(key for key, item in DESTINATIONS.items() if item.url == url)
+        data["destination"] = next(key for key, item in CATALOG.items() if item.url == url)
         data["canGoBack"] = len(self.history) > 1
         return data
 
@@ -166,7 +185,7 @@ class BrowserController:
         if destination not in snapshot["links"]:
             raise PolicyViolation("That approved link is unavailable on the current page.")
         # Follow the public link directly without invoking page handlers or form submission.
-        await self.navigate(DESTINATIONS[destination].url)
+        await self.navigate(CATALOG[destination].url)
 
     async def scroll(self, direction: str):
         if not self.page or not self.history:
@@ -190,25 +209,30 @@ class BrowserController:
     async def handoff(self, destination: str | None):
         self.private = True
         await self._close_context()
-        await self._start_browser()
-        self.context = await self.browser.new_context(
+        self.private_browser = await self._launch(os.environ.get("PRIVATE_DISPLAY"))
+        self.context = await self.private_browser.new_context(
             no_viewport=True, accept_downloads=False, permissions=[],
         )
         private_page = await self.context.new_page()
-        if destination:
+        if destination in DEMO_DESTINATIONS:
+            await private_page.set_content(PRIVATE_SIGNIN)
+        elif destination:
             # Human browsing starts at the public entry point in a fresh context.
             try:
-                await private_page.goto(DESTINATIONS[destination].url, wait_until="commit", timeout=6000)
+                await private_page.goto(CATALOG[destination].url, wait_until="commit", timeout=6000)
             except Error:
                 pass
 
     async def discard_private(self):
         await self._close_context()
+        if self.private_browser:
+            await self.private_browser.close()
+            self.private_browser = None
         self.private = False
 
     async def close(self):
         try:
-            await self._close_context()
+            await self.discard_private()
             if self.browser:
                 await self.browser.close()
         finally:

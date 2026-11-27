@@ -5,9 +5,11 @@ services:
     shm_size: 256mb
     environment:
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-flash-latest}
       DESKTOP_WS_URL: ws://127.0.0.1:6080
+      WATCH_WS_URL: ws://127.0.0.1:6081
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      test: ["CMD", "python", "-c", "import socket, urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2); [socket.create_connection(('127.0.0.1', port), 1).close() for port in (5900, 5901, 6080, 6081)]"]
       interval: 5s
       timeout: 4s
       retries: 6

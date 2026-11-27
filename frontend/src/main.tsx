@@ -1,197 +1,352 @@
-import { StrictMode, useEffect, useState } from 'react';
+import { StrictMode, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
-  Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Compass,
-  Globe2, LockKeyhole, Play, RefreshCw, ShieldCheck, Sparkles, Volume2,
+  Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Compass, Globe2, LockKeyhole,
+  Mic, Play, ShieldCheck, Sparkles, Square, Volume2,
 } from 'lucide-react';
 
-import { request, type Operation, type Session, type State } from './api';
+import { request, type ConversationEntry, type Language, type Operation, type Session, type State } from './api';
+import { recognitionConstructor, speak, speechLocale, type LocalRecognition } from './voice';
 import './styles.css';
 
-const statusLabels: Record<State, string> = {
+const labels: Record<State, string> = {
   IDLE: 'Ready', RUNNING: 'Working', PRIVATE: 'Private control', COMPLETED: 'Action complete', ERROR: 'Needs attention',
 };
-const messages = {
+const empty: Session = {
+  state: 'IDLE', page: null, recommendation: null, activity: [], desktopAvailable: false, desktopReady: false,
+  watchAvailable: false, agentActive: false, geminiConfigured: false, conversation: [],
+};
+const replies: Record<Language, Record<string, string>> = {
   'en-IN': {
-    ready: 'Choose an official destination to get started.',
-    public: 'Choose a public link to continue or take control to use the website directly.',
-    private: 'Private control is active. You can resume the assistant when you are finished.',
+    ready: 'Ask for a public service or try the practice demo.',
+    request: 'Find public information about {topic}.', demo: 'Run the practice portal demo.',
+    opened: 'The page is ready. You can explore or take control.',
+    unsupported: 'Try asking about driving licences, scholarships, health, pensions or helplines.',
+    sensitive: 'Keep sensitive details out of the assistant. Take Control if you need to use the website directly.',
+    handoff: 'Private control is ready. Use the browser panel.',
+    stopped: 'The assistant stopped.', failed: 'I could not open the page. Try again or choose another destination.',
   },
   'ta-IN': {
-    ready: 'தொடங்க ஓர் அதிகாரப்பூர்வ இணையதளத்தைத் தேர்வுசெய்யுங்கள்.',
-    public: 'தொடர ஓர் இணைப்பைத் தேர்வுசெய்யுங்கள் அல்லது இணையதளத்தை நீங்களே பயன்படுத்துங்கள்.',
-    private: 'தனிப்பட்ட கட்டுப்பாடு செயல்பாட்டில் உள்ளது. முடிந்ததும் உதவியாளரை மீண்டும் இயக்கலாம்.',
+    ready: 'ஒரு பொதுச் சேவையைக் கேளுங்கள் அல்லது பயிற்சியைத் தொடங்குங்கள்.',
+    request: '{topic} பற்றிய பொதுத் தகவலைக் கண்டறியுங்கள்.', demo: 'பயிற்சியைத் தொடங்குங்கள்.',
+    opened: 'பக்கம் தயாராக உள்ளது. பார்க்கலாம் அல்லது கட்டுப்பாட்டை ஏற்கலாம்.',
+    unsupported: 'ஓட்டுநர் உரிமம், கல்வி உதவித்தொகை, மருத்துவம், ஓய்வூதியம் அல்லது உதவி எண் பற்றிக் கேளுங்கள்.',
+    sensitive: 'தனிப்பட்ட விவரங்களை இங்கே கொடுக்க வேண்டாம். இணையதளத்தை நீங்களே பயன்படுத்த கட்டுப்பாட்டை ஏற்கவும்.',
+    handoff: 'தனிப்பட்ட கட்டுப்பாடு இயக்கப்பட்டுள்ளது. உலாவியைப் பயன்படுத்துங்கள்.',
+    stopped: 'உதவியாளர் நிறுத்தப்பட்டார்.', failed: 'பக்கத்தைத் திறக்க முடியவில்லை. மீண்டும் முயலுங்கள்.',
   },
-};
-const emptySession: Session = {
-  state: 'IDLE', page: null, recommendation: null, activity: [], desktopAvailable: false,
+  tanglish: {
+    ready: 'Public service pathi kelunga, illa practice demo try pannunga.',
+    request: '{topic} pathi public information venum.', demo: 'Practice demo start pannunga.',
+    opened: 'Page ready. Explore pannalaam, illa control eduthukkalaam.',
+    unsupported: 'Driving licence, scholarship, maruthuvam, pension illa helpline pathi kelunga.',
+    sensitive: 'Private details inga solladheenga. Website use panna Take Control press pannunga.',
+    handoff: 'Private control ready. Browser panel use pannunga.',
+    stopped: 'Assistant nindruchu.', failed: 'Page open aagala. Marubadiyum try pannunga.',
+  },
 };
 
 function App() {
-  const [session, setSession] = useState(emptySession);
-  const [destinations, setDestinations] = useState<Record<string, string>>({});
+  const [session, setSession] = useState(empty);
+  const [catalog, setCatalog] = useState<Record<string, string>>({});
   const [selected, setSelected] = useState('india');
-  const [language, setLanguage] = useState<keyof typeof messages>('en-IN');
+  const [language, setLanguage] = useState<Language>('en-IN');
+  const [text, setText] = useState('');
+  const [voiceOn, setVoiceOn] = useState(false);
+  const [listening, setListening] = useState(false);
   const [ready, setReady] = useState(false);
   const [pending, setPending] = useState(false);
+  const [privacyPending, setPrivacyPending] = useState(false);
   const [error, setError] = useState('');
+  const recognition = useRef<LocalRecognition | null>(null);
+  const voiceEpoch = useRef(0);
+  const peerAudioPause = useRef(0);
+  const revision = useRef(0);
+  const channel = useRef<BroadcastChannel | null>(null);
+  const latest = useRef(session);
+  const commandPending = useRef(false);
+  const transition = useRef(false);
+  const conversation = useRef<HTMLOListElement>(null);
+  const timeline = useRef<HTMLOListElement>(null);
+  const isPrivate = session.state === 'PRIVATE';
+  const busy = pending || session.state === 'RUNNING';
+  const secure = isPrivate || privacyPending;
 
-  async function load() {
-    setError('');
-    try {
-      const [next, catalog] = await Promise.all([
-        request<Session>('session'), request<Record<string, string>>('destinations'),
-      ]);
-      setSession(next);
-      setDestinations(catalog);
-      setReady(true);
-    } catch {
-      setError('The local service is unavailable. Try reconnecting.');
+  function stopAudio() {
+    voiceEpoch.current += 1;
+    const instance = recognition.current;
+    recognition.current = null;
+    instance?.abort();
+    window.speechSynthesis?.cancel();
+    setListening(false);
+  }
+
+  function accept(next: Session) {
+    if ((next.state === 'PRIVATE' || next.state === 'RUNNING') && next.state !== latest.current.state) {
+      stopAudio();
+      setText('');
     }
+    latest.current = next;
+    setSession(next);
   }
 
   useEffect(() => {
-    void load();
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const privacyChannel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('speak2civic-privacy') : null;
+    channel.current = privacyChannel;
+    if (privacyChannel) privacyChannel.onmessage = () => {
+      peerAudioPause.current = performance.now() + 1000;
+      stopAudio();
+      setText('');
+    };
+    async function poll() {
+      const generation = revision.current;
+      try {
+        const next = await request<Session>('session');
+        if (alive && generation === revision.current) {
+          accept(next);
+          setReady(true);
+        }
+      } catch {
+        if (alive) {
+          stopAudio();
+          setReady(false);
+        }
+      } finally {
+        if (alive) timer = setTimeout(poll, 400);
+      }
+    }
+    void request<Record<string, string>>('destinations').then(data => {
+      if (alive) setCatalog(data);
+    }).catch(() => { if (alive) setError('Could not load the public catalog. Refresh to retry.'); });
+    void poll();
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+      privacyChannel?.close();
+      channel.current = null;
+      recognition.current?.abort();
+    };
   }, []);
 
-  async function update(path: string, data: object) {
-    setPending(true);
+  const lastReply = session.conversation.at(-1);
+  const spokenReply = useRef<number | null>(null);
+
+  function message(entry: ConversationEntry) {
+    return (replies[language][entry.message] ?? entry.message)
+      .replace('{topic}', entry.topic ? catalog[entry.topic] ?? 'public services' : 'public services');
+  }
+
+  useEffect(() => {
+    if (!lastReply || lastReply.role !== 'assistant') return;
+    // Polls deserialize new objects. Only announce an actually new conversation turn.
+    if (spokenReply.current === lastReply.id) return;
+    spokenReply.current = lastReply.id;
+    if (voiceOn && !secure && !busy) speak(message(lastReply), language);
+  }, [lastReply, voiceOn, secure, busy, language]);
+
+  useEffect(() => {
+    for (const list of [conversation.current, timeline.current]) {
+      if (list) list.scrollTop = list.scrollHeight;
+    }
+  }, [session.conversation.length, session.activity.length]);
+
+  async function update(path: string, data: object, foreground = true) {
+    const generation = ++revision.current;
+    if (foreground) {
+      commandPending.current = true;
+      setPending(true);
+    }
     setError('');
     try {
-      setSession(await request<Session>(path, data));
+      const next = await request<Session>(path, data);
+      if (generation === revision.current) {
+        revision.current += 1;
+        accept(next);
+      }
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : 'Could not complete the request.');
-      try {
-        setSession(await request<Session>('session'));
-      } catch {
-        setReady(false);
+      if (generation === revision.current) {
+        setError(failure instanceof Error ? failure.message : 'Could not complete the request.');
       }
     } finally {
-      setPending(false);
+      if (foreground) {
+        commandPending.current = false;
+        setPending(false);
+      }
     }
   }
 
-  const isPrivate = session.state === 'PRIVATE';
-  const isBusy = pending || session.state === 'RUNNING';
-  const page = session.page;
-  const message = messages[language][isPrivate ? 'private' : page ? 'public' : 'ready'];
-
   function act(operation: Operation, target?: string) {
+    if (commandPending.current || transition.current || latest.current.state === 'PRIVATE') return;
+    stopAudio();
     void update('action', { operation, target });
   }
 
-  function privacy(takeControl: boolean) {
-    window.speechSynthesis?.cancel();
-    void update(
-      `privacy/${takeControl ? 'take-control' : 'resume'}`,
-      takeControl ? {} : { authorized: true },
-    );
+  function run(utterance: string, demo = false) {
+    if ((!demo && !utterance.trim()) || commandPending.current || transition.current ||
+        latest.current.state === 'PRIVATE' || latest.current.state === 'RUNNING') return;
+    stopAudio();
+    channel.current?.postMessage('pause audio');
+    setText('');
+    void update('agent/run', { text: demo ? '' : utterance.trim().slice(0, 350), language, demo });
   }
 
-  function speak() {
-    const voice = new SpeechSynthesisUtterance(message);
-    voice.lang = language;
-    window.speechSynthesis.cancel();
-    window.speechSynthesis.speak(voice);
+  async function privacy(takeControl: boolean) {
+    if (transition.current) return;
+    transition.current = true;
+    setPrivacyPending(true);
+    stopAudio();
+    channel.current?.postMessage('pause audio');
+    setText('');
+    await update(takeControl ? 'privacy/take-control' : 'privacy/resume', takeControl ? {} : { authorized: true }, false);
+    transition.current = false;
+    setPrivacyPending(false);
   }
+
+  async function listen() {
+    if (listening) { stopAudio(); return; }
+    if (secure || busy || !ready || performance.now() < peerAudioPause.current) return;
+    const Constructor = recognitionConstructor();
+    if (!Constructor) { setError('On-device speech input is unavailable. Type your request below.'); return; }
+    const instance = new Constructor();
+    if (!('processLocally' in instance)) {
+      setError('This browser lacks on-device speech recognition. Type your request below.');
+      return;
+    }
+    const epoch = ++voiceEpoch.current;
+    instance.lang = speechLocale(language);
+    instance.processLocally = true;
+    instance.continuous = false;
+    instance.interimResults = false;
+    setError('');
+    try {
+      const available = await Constructor.available?.({ langs: [instance.lang], processLocally: true });
+      if (voiceEpoch.current !== epoch) return;
+      if (available && available !== 'available') {
+        setError('This language needs an on-device speech pack. Use text input if your browser cannot install it.');
+        if (available === 'downloadable' && Constructor.install) {
+          const installed = await Constructor.install({ langs: [instance.lang] });
+          if (voiceEpoch.current !== epoch || !installed) return;
+          setError('');
+        } else return;
+      }
+      const current = await request<Session>('session');
+      if (voiceEpoch.current !== epoch || current.state === 'PRIVATE' || current.state === 'RUNNING' ||
+          transition.current || performance.now() < peerAudioPause.current) return;
+      recognition.current = instance;
+      instance.onresult = event => {
+        if (recognition.current === instance && voiceEpoch.current === epoch) {
+          run(event.results[0]?.[0]?.transcript ?? '');
+        }
+      };
+      instance.onend = () => {
+        if (recognition.current === instance) {
+          recognition.current = null;
+          setListening(false);
+        }
+      };
+      instance.onerror = () => {
+        if (recognition.current === instance) {
+          setError('Speech input stopped. Check microphone permission or type your request.');
+          stopAudio();
+        }
+      };
+      window.speechSynthesis?.cancel();
+      instance.start();
+      setListening(true);
+    } catch {
+      if (voiceEpoch.current === epoch) {
+        stopAudio();
+        setError('Microphone input could not start. Type your request below.');
+      }
+    }
+  }
+
+  const showWatcher = session.watchAvailable && !secure;
+  const publicPage = !secure ? session.page : null;
+  const isDemo = publicPage?.destination.startsWith('demo-');
+  const canRun = ready && !secure && !busy;
 
   return (
     <div className="shell">
       <header className="masthead">
-        <a className="brand" href="/">
-          <span className="brand-mark"><Compass size={24} aria-hidden="true" /></span>
-          <span>Speak2Civic</span>
-        </a>
+        <a className="brand" href="/"><span className="brand-mark"><Compass size={24} /></span>Speak2Civic</a>
         <span className={`status status-${session.state.toLowerCase()}`} role="status">
-          <i />{!ready ? 'Disconnected' : isBusy ? 'Working' : statusLabels[session.state]}
+          <i />{!ready ? 'Connecting' : privacyPending ? 'Switching control' : labels[session.state]}
         </span>
       </header>
 
       <main>
         <div className="intro">
           <h1>Public service navigator</h1>
-          <p>Explore official Indian government services with guided browser controls.</p>
+          <p>Find Indian government services in English, Tamil or Tanglish.</p>
         </div>
-
-        {error && (
-          <div className="error" role="alert">
-            <span>{error}</span>
-            {!ready && <button onClick={() => void load()}>Reconnect</button>}
-          </div>
-        )}
+        {error && <div className="error" role="alert">{error}</div>}
 
         <div className="workspace">
           <section className="panel browser-panel" aria-labelledby="browser-title">
             <div className="panel-head">
               <h2 id="browser-title"><Globe2 size={19} /> Browser</h2>
-              {isPrivate ? (
-                <button className="primary compact" disabled={isBusy} onClick={() => privacy(false)}>
-                  <Play size={16} /> Resume
-                </button>
-              ) : (
-                <button className="secondary compact" disabled={!ready || isBusy} onClick={() => privacy(true)}>
-                  <LockKeyhole size={16} /> Take Control
-                </button>
-              )}
+              <div className="button-row">
+                {isPrivate ? (
+                  <button className="primary compact" disabled={privacyPending}
+                    onClick={() => void privacy(false)}><Play size={16} /> Resume</button>
+                ) : (
+                  <>
+                    <button className="secondary compact" disabled={!session.agentActive || secure}
+                      onClick={() => void update('agent/stop', {}, false)}><Square size={15} /> Stop</button>
+                    <button className="secondary compact" disabled={!ready || privacyPending}
+                      onClick={() => void privacy(true)}><LockKeyhole size={16} /> Take Control</button>
+                  </>
+                )}
+              </div>
             </div>
-
             {isPrivate ? (
               <>
-                <div className="private-note">
-                  <ShieldCheck size={19} />
-                  <span>Browser control belongs to you. Resume closes this private browser session.</span>
-                </div>
-                {session.desktopAvailable ? (
+                <div className="private-note"><ShieldCheck size={19} />
+                  <span>Assistant and microphone paused. Resume closes this private browser.</span></div>
+                {session.desktopAvailable && session.desktopReady && !privacyPending ? (
                   <iframe className="desktop" title="Private browser"
                     src="/novnc/vnc.html?autoconnect=1&resize=scale&path=api%2Fdesktop" />
-                ) : (
-                  <div className="empty">Interactive browser access is available in Docker Compose.</div>
-                )}
+                ) : <div className="empty">{session.desktopAvailable ? 'Preparing the private browser…' : 'Private browser access requires the Docker desktop services.'}</div>}
               </>
-            ) : (
+            ) : secure ? <div className="empty">Switching to private control…</div> : (
               <>
                 <div className="browser-tools" aria-label="Browser navigation">
-                  <button className="icon" aria-label="Previous page" title="Previous page"
-                    disabled={!page?.canGoBack || isBusy} onClick={() => act('back')}><ArrowLeft size={18} /></button>
-                  <button className="icon" aria-label="Refresh summary" title="Refresh summary"
-                    disabled={!page || isBusy} onClick={() => act('inspect')}><RefreshCw size={16} /></button>
-                  <select aria-label="Official destination" value={selected} disabled={!ready || isBusy}
+                  <button className="icon" aria-label="Previous page" disabled={!publicPage?.canGoBack || busy}
+                    onClick={() => act('back')}><ArrowLeft size={18} /></button>
+                  <select aria-label="Official destination" value={selected} disabled={!canRun}
                     onChange={event => setSelected(event.target.value)}>
-                    {Object.entries(destinations).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+                    {Object.entries(catalog).filter(([key]) => !key.startsWith('demo-')).map(([id, label]) =>
+                      <option key={id} value={id}>{label}</option>)}
                   </select>
-                  <button className="primary" disabled={!ready || isBusy} onClick={() => act('navigate', selected)}>
-                    Open <ArrowRight size={17} />
-                  </button>
+                  <button className="primary" disabled={!canRun || !catalog[selected]}
+                    onClick={() => act('navigate', selected)}>Open <ArrowRight size={17} /></button>
                 </div>
-
-                {page ? (
-                  <div className="summary">
-                    <h3>{destinations[page.destination]}</h3>
-                    <p>{page.headings} headings · {page.scrollPercent}% scrolled</p>
-                    <div className="links" aria-label="Approved links">
-                      {page.links.map(id => (
-                        <button className="link" key={id} disabled={isBusy} onClick={() => act('click', id)}>
-                          {destinations[id]}<ArrowRight size={17} />
-                        </button>
-                      ))}
-                      {!page.links.length && <p>This page has no links in the public catalog.</p>}
-                    </div>
-                    <div className="scroll-tools">
-                      <button className="secondary compact" disabled={isBusy} onClick={() => act('scroll', 'up')}>
-                        <ArrowUp size={16} /> Scroll up
-                      </button>
-                      <button className="secondary compact" disabled={isBusy} onClick={() => act('scroll', 'down')}>
-                        <ArrowDown size={16} /> Scroll down
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="empty">
-                    <span className="empty-icon"><Compass size={34} /></span>
-                    <h3>Open an official destination</h3>
-                    <p>Approved links will appear here once the page loads.</p>
-                  </div>
+                {showWatcher && (
+                  <iframe className="desktop" title="Read-only browser"
+                    src="/novnc/vnc.html?autoconnect=1&resize=scale&view_only=1&path=api%2Fwatch" />
                 )}
+                {publicPage ? (
+                  <div className={`summary ${showWatcher ? 'summary-compact' : ''}`}>
+                    <h3>{catalog[publicPage.destination]}</h3>
+                    <p>{isDemo ? 'Simulated portal · ' : ''}{publicPage.headings} headings · {publicPage.scrollPercent}% scrolled</p>
+                    <div className="links" aria-label="Approved links">
+                      {publicPage.links.map(id => <button className="link" key={id} disabled={busy}
+                        onClick={() => act('click', id)}>{catalog[id]}<ArrowRight size={17} /></button>)}
+                    </div>
+                    <div className="button-row">
+                      <button className="secondary compact" disabled={busy}
+                        onClick={() => act('scroll', 'up')}><ArrowUp size={16} /> Scroll up</button>
+                      <button className="secondary compact" disabled={busy}
+                        onClick={() => act('scroll', 'down')}><ArrowDown size={16} /> Scroll down</button>
+                    </div>
+                  </div>
+                ) : !showWatcher && <div className="empty">
+                  <span className="empty-icon"><Compass size={34} /></span>
+                  <h3>Open an official destination</h3><p>Ask the assistant or choose a public page.</p>
+                </div>}
               </>
             )}
           </section>
@@ -200,37 +355,53 @@ function App() {
             <section className="panel" aria-labelledby="assistant-title">
               <div className="panel-head">
                 <h2 id="assistant-title"><Sparkles size={18} /> Assistant</h2>
+                <span className="mode">{session.geminiConfigured ? 'Gemini configured' : 'Keyless mode'}</span>
               </div>
               <div className="side-content">
-                <p lang={language}>{message}</p>
-                {session.recommendation && !isPrivate && (
-                  <p className="recommendation">Suggested next page: {destinations[session.recommendation]}</p>
-                )}
                 <div className="voice-controls">
-                  <select aria-label="Guidance language" value={language}
-                    onChange={event => setLanguage(event.target.value as keyof typeof messages)}>
-                    <option value="en-IN">English</option>
-                    <option value="ta-IN">தமிழ்</option>
+                  <select aria-label="Assistant language" value={language} disabled={secure}
+                    onChange={event => { stopAudio(); setLanguage(event.target.value as Language); }}>
+                    <option value="en-IN">English</option><option value="ta-IN">தமிழ்</option>
+                    <option value="tanglish">Tanglish</option>
                   </select>
-                  <button className="secondary compact" disabled={!('speechSynthesis' in window) || isPrivate || isBusy}
-                    onClick={speak}><Volume2 size={17} /> Listen</button>
+                  <button className="secondary compact" aria-pressed={voiceOn}
+                    disabled={secure || !('speechSynthesis' in window)} onClick={() => {
+                      if (voiceOn) stopAudio();
+                      setVoiceOn(!voiceOn);
+                    }}><Volume2 size={17} /> {voiceOn ? 'Voice on' : 'Voice off'}</button>
                 </div>
-                {page && !isPrivate && (
-                  <button className="secondary compact" disabled={isBusy} onClick={() => act('guide')}>
-                    <Sparkles size={16} /> Suggest a next page
-                  </button>
-                )}
+                <ol ref={conversation} className="conversation" aria-label="Conversation history" aria-live="polite">
+                  {session.conversation.map((entry) => (
+                    <li className={entry.role} key={entry.id}><strong>{entry.role === 'user' ? 'You' : 'Assistant'}</strong>
+                      <span lang={speechLocale(language)}>{message(entry)}</span></li>
+                  ))}
+                </ol>
+                {!session.conversation.length && <p lang={speechLocale(language)}>{replies[language].ready}</p>}
+                <form className="composer" onSubmit={event => { event.preventDefault(); run(text); }}>
+                  <label htmlFor="request">Ask about a public service</label>
+                  <input id="request" type="text" value={text} maxLength={350} autoComplete="off"
+                    placeholder="Where can I find driving licence information?"
+                    disabled={!canRun} onChange={event => setText(event.target.value)} />
+                  <div className="button-row">
+                    <button type="button" className="secondary compact" aria-pressed={listening}
+                      disabled={!canRun} onClick={() => void listen()}>
+                      <Mic size={17} /> {listening ? 'Stop listening' : 'Speak'}</button>
+                    <button className="primary compact" disabled={!canRun || !text.trim()}
+                      type="submit">Send <ArrowRight size={16} /></button>
+                  </div>
+                </form>
+                <button className="secondary compact" disabled={!canRun} onClick={() => run('', true)}>
+                  <Play size={15} /> Try the simulated portal
+                </button>
               </div>
             </section>
 
             <section className="panel" aria-labelledby="activity-title">
-              <div className="panel-head"><h2 id="activity-title"><Activity size={18} /> Activity log</h2></div>
+              <div className="panel-head"><h2 id="activity-title"><Activity size={18} /> Activity timeline</h2></div>
               <div className="side-content">
-                {!session.activity.length ? <p>No browser activity yet.</p> : (
-                  <ol className="activity" aria-live="polite">
-                    {session.activity.map((item, index) => <li key={index}>{item}</li>)}
-                  </ol>
-                )}
+                {session.activity.length ? <ol ref={timeline} className="activity" aria-live="polite">
+                  {session.activity.map((item, index) => <li key={index}>{item}</li>)}
+                </ol> : <p>No browser activity yet.</p>}
               </div>
             </section>
           </aside>

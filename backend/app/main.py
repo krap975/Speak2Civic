@@ -8,13 +8,14 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from playwright.async_api import Error
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
 from .browser import BrowserController, BrowserUnavailable
-from .policy import DESTINATIONS, PolicyViolation
+from .agent import Language
+from .policy import CATALOG, PolicyViolation
 from .session import AgentSession, PrivateMode
 
 
@@ -22,6 +23,13 @@ class Action(BaseModel):
     model_config = ConfigDict(extra="forbid")
     operation: Literal["navigate", "click", "scroll", "back", "inspect", "guide"]
     target: str | None = None
+
+
+class AgentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    text: str = Field(default="", max_length=350)
+    language: Language = "en-IN"
+    demo: StrictBool = False
 
 
 class Resume(BaseModel):
@@ -35,14 +43,13 @@ def valid_origin(request: Request | WebSocket) -> bool:
     return origin is None or origin in (f"http://{host}", f"https://{host}")
 
 
-def create_app(browser=None, desktop_url: str | None = None):
-    session = AgentSession(browser or BrowserController(), bool(desktop_url))
+def create_app(browser=None, desktop_url: str | None = None, watch_url: str | None = None):
+    session = AgentSession(browser or BrowserController(), bool(desktop_url), bool(watch_url))
 
     @asynccontextmanager
     async def lifespan(_app):
         yield
-        session.desktop_stop.set()
-        await session.browser.close()
+        await session.shutdown()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
@@ -87,12 +94,12 @@ def create_app(browser=None, desktop_url: str | None = None):
 
     @app.get("/api/destinations")
     async def destinations():
-        return {key: item.label for key, item in DESTINATIONS.items()}
+        return {key: item.label for key, item in CATALOG.items()}
 
     @app.post("/api/action")
     async def action(request: Action):
         if request.operation in {"navigate", "click"}:
-            if request.target not in DESTINATIONS:
+            if request.target not in CATALOG:
                 raise HTTPException(400, "Select an approved public destination.")
         elif request.operation == "scroll":
             if request.target not in {"up", "down"}:
@@ -100,6 +107,14 @@ def create_app(browser=None, desktop_url: str | None = None):
         elif request.target is not None:
             raise HTTPException(400, "This action takes no destination.")
         return await session.execute(request.operation, request.target)
+
+    @app.post("/api/agent/run", status_code=202)
+    async def run_agent(request: AgentRequest):
+        return await session.start_agent(request.text, request.demo)
+
+    @app.post("/api/agent/stop")
+    async def stop_agent():
+        return await session.stop_agent()
 
     @app.post("/api/privacy/take-control")
     async def take_control():
@@ -112,11 +127,14 @@ def create_app(browser=None, desktop_url: str | None = None):
         return await session.resume()
 
     @app.websocket("/api/desktop")
+    @app.websocket("/api/watch")
     async def desktop(socket: WebSocket):
-        if not valid_origin(socket) or not desktop_url:
+        watching = socket.url.path == "/api/watch"
+        upstream_url = watch_url if watching else desktop_url
+        if not valid_origin(socket) or not upstream_url:
             await socket.close(code=1008)
             return
-        stop = await session.connect_desktop()
+        stop = session.connect_watch() if watching else await session.connect_desktop()
         if stop is None:
             await socket.close(code=1008)
             return
@@ -135,7 +153,7 @@ def create_app(browser=None, desktop_url: str | None = None):
         protocol = "binary" if "binary" in socket.scope.get("subprotocols", []) else None
         try:
             await socket.accept(subprotocol=protocol)
-            async with connect(desktop_url, proxy=None, open_timeout=4, close_timeout=1) as upstream:
+            async with connect(upstream_url, proxy=None, open_timeout=4, close_timeout=1) as upstream:
                 tasks = [
                     asyncio.create_task(upload(upstream)),
                     asyncio.create_task(download(upstream)),
@@ -155,9 +173,11 @@ def create_app(browser=None, desktop_url: str | None = None):
             except (WebSocketDisconnect, RuntimeError, OSError):
                 pass
             finally:
-                session.desktop_closed.set()
+                (session.watch_closed if watching else session.desktop_closed).set()
 
     return app
 
 
-app = create_app(desktop_url=os.environ.get("DESKTOP_WS_URL"))
+app = create_app(
+    desktop_url=os.environ.get("DESKTOP_WS_URL"), watch_url=os.environ.get("WATCH_WS_URL"),
+)
