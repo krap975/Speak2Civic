@@ -7,8 +7,8 @@ from playwright.async_api import Error
 
 from . import agent, conversation
 from .browser import BrowserController, BrowserUnavailable
-from .policy import CATALOG, DESTINATIONS, PolicyViolation
-from .reasoning import recommend
+from .policy import CATALOG, DESTINATIONS, SERVICE_PAGES, related_pages, PolicyViolation
+from .reasoning import recommend, failure_kind
 
 
 class State(StrEnum):
@@ -41,6 +41,7 @@ class AgentSession:
         if not 1 <= self.action_budget <= 32 or not 0 < self.task_timeout <= 300:
             raise ValueError("Agent budget must be 1..32 and timeout must be >0..300 seconds")
         self.memory = conversation.Memory()
+        self.provider_status = {"mode": "deterministic", "status": "keyless" if not os.environ.get("GEMINI_API_KEY") else "not_requested"}
         self._remembered_actions = 0
         self.task: agent.TaskState | None = None
         self.browser = browser
@@ -58,6 +59,8 @@ class AgentSession:
         self.turn = 0
         self.state = State.IDLE
         self.lock = asyncio.Lock()
+        self._shutdown_lock = asyncio.Lock()
+        self._closing = False
         self.snapshot = None
         self.recommendation = None
         self.activity: list[str] = []
@@ -71,6 +74,12 @@ class AgentSession:
     def _sync_memory(self):
         public = self.state != State.PRIVATE and not self.handoff_pending
         self.memory.public_context = agent.PageContext.model_validate(self.snapshot["context"]) if public and self.snapshot and self.snapshot.get("context") else None
+        if public and self.memory.public_context:
+            context = self.memory.public_context
+            scope = related_pages(self.memory.current_goal)
+            pages = [page for page in self.memory.evidence_pages if page.destination in scope] if context.destination in scope else []
+            self.memory.evidence_pages = [page for page in pages if page.url != context.url] + [context]
+            self.memory.evidence_pages = self.memory.evidence_pages[-3:]
         if self.task:
             fresh = self.task.completed_actions[self._remembered_actions:]
             self.memory.completed_steps = [*self.memory.completed_steps, *fresh][-32:]
@@ -84,12 +93,14 @@ class AgentSession:
             self.memory.task_status = "failed"
         if not public:
             self.memory.public_context = None
+            self.memory.evidence_pages = []
             self.memory.pending_question = None
             self.memory.task_status = "private"
 
     def status(self):
         self._sync_memory()
         return {
+            "provider": self.provider_status,
             "memory": self.memory.model_dump(),
             "task": self.task.model_dump() if self.task else None,
             "state": self.state,
@@ -106,6 +117,8 @@ class AgentSession:
         }
 
     def _require_public(self):
+        if self._closing:
+            raise PolicyViolation("The assistant is shutting down.")
         if self.state == State.PRIVATE or self.handoff_pending:
             raise PrivateMode("Resume the assistant before using browser actions.")
 
@@ -239,12 +252,17 @@ class AgentSession:
 
     async def converse(self, text: str, language: agent.Language | None = None, demo: bool = False):
         self._require_public()
+        recognized = agent.interpret(text)
         turn = conversation.classify(text, self.memory)
         if language is not None:
             self.memory.language = language
         if turn.language:
             self.memory.language = turn.language
         self.memory.last_turn = turn.kind
+        if recognized.jurisdiction == "Tamil Nadu":
+            self.memory.state = "Tamil Nadu"
+        if turn.kind in ("documents", "fees", "eligibility", "procedure", "next"):
+            self.memory.requested_information = turn.kind
         if demo:
             return await self.start_agent("", True)
         if turn.kind == "sensitive":
@@ -265,7 +283,7 @@ class AgentSession:
                 await self.job
             self._require_public()
             # Pass only a recognized catalog label into the existing task loop.
-            return await self.start_agent(turn.topic.replace("-", " "), False)
+            return await self.start_agent(turn.topic.replace("-", " "), False, recognized)
         if turn.kind in ("preference", "clarification_state"):
             self.memory.state = "Tamil Nadu"
             self.memory.pending_question = None if self.memory.current_goal else "service"
@@ -311,35 +329,119 @@ class AgentSession:
                     return self.status()
                 self.snapshot = observed
             self._sync_memory()
-            kind = "explain" if turn.kind == "language" else "next" if turn.kind == "back" else turn.kind
+            kind = self.memory.requested_information if turn.kind == "language" else "next" if turn.kind == "back" else turn.kind
+            reply = await self._ground_current(kind)
+            if reply is not None and self.state != State.PRIVATE and not self.handoff_pending and not self.cancel.is_set():
+                self._publish_reply(reply)
+            return self.status()
+
+    def _publish_reply(self, reply: dict):
+        if reply.get("needs_exploration") and self.task and self.task.progress == "completed" and related_pages(self.memory.current_goal):
+            self.task.progress = "waiting"
+            self.task.termination_reason = "insufficient_evidence"
+            self.state = State.IDLE
+            self._record("Public page reached, but the requested information remains unverified.")
+        self._say("assistant", "guidance")
+        reply = {key: value for key, value in reply.items() if key not in ("needs_exploration", "next_action")}
+        self.conversation[-1].update(reply)
+        self.provider_status = {"mode": reply.get("response_mode", "deterministic"), "status": reply.get("diagnostic", "not_requested")}
+        self._record(f"Public answer: {self.provider_status['mode']} ({self.provider_status['status']}).")
+
+    async def _ground_current(self, kind: str):
+        try:
+            async with asyncio.timeout(min(self.task_timeout, 90)):
+                return await self._grounded_loop(kind)
+        except TimeoutError:
+            self._record("Public answer timed out; no generated claims were accepted.")
+            return {"text": conversation.MESSAGES[self.memory.language]["unverified"], "language": self.memory.language,
+                    "sources": [], "response_mode": "deterministic", "diagnostic": "timeout"}
+
+    async def _grounded_loop(self, kind: str):
+        visited = {page.destination for page in self.memory.evidence_pages}
+        reply = None
+        for index in range(3):  # At most two further approved navigations per question.
+            if self.cancel.is_set() or self.handoff_pending:
+                return None
+            self._require_public()
+            self._sync_memory()
             self.planning_task = asyncio.create_task(conversation.guidance(
                 kind, self.memory.public_context, self.memory.language, self.memory.current_goal,
-                bool(os.environ.get("GEMINI_API_KEY"))))
+                bool(os.environ.get("GEMINI_API_KEY")), self.memory.evidence_pages, self.memory.service_variant, self.memory.state))
             try:
                 reply = await self.planning_task
             except asyncio.CancelledError:
                 if self.handoff_pending:
-                    return self.status()
+                    return None
                 if not self.cancel.is_set():
                     raise
                 self._respond("stopped")
-                return self.status()
+                return None
             finally:
                 self.planning_task = None
+            if self.cancel.is_set() or self.handoff_pending:
+                return None
             self._require_public()
-            if not self.cancel.is_set():
-                self._say("assistant", "guidance")
-                self.conversation[-1].update(reply)
-                self._record("Answered using the current public page; no navigation restarted.")
-            return self.status()
+            proposed = reply.get("next_action")
+            pages = related_pages(self.memory.current_goal)
+            if not reply.get("needs_exploration") or not pages or index == 2:
+                break
+            if self.task and self.task.remaining_budget <= 0:
+                break
+            preferred = [page for page in pages if ("fee" in page if kind == "fees" else "document" in page if kind == "documents" else False)]
+            target = next((page for page in (*preferred, *pages) if page not in visited), None)
+            if proposed:
+                candidate = agent.ToolCall.model_validate(proposed)
+                if candidate.operation == "navigate" and candidate.destination in pages and candidate.destination not in visited:
+                    target = candidate.destination
+                elif candidate.operation == "click" and candidate.identifier and candidate.identifier[8:] in pages and candidate.identifier[8:] not in visited and self._safe_step(candidate, (self.memory.current_goal,), []):
+                    target = candidate.identifier[8:]
+            if not target:
+                break
+            visited.add(target)
+            step = agent.ToolCall(operation="navigate", destination=target)
+            if not self._safe_step(step, (self.memory.current_goal,), []):
+                break
+            before = self.snapshot["destination"] if self.snapshot else None
+            if self.task:
+                self.task.remaining_budget -= 1
+            self._record(f"Checking additional official evidence: {CATALOG[target].label}.")
+            try:
+                await self.browser.navigate(CATALOG[target].url)
+                if self.cancel.is_set() or self.handoff_pending:
+                    return None
+                self._require_public()
+                observed = await self.browser.inspect()
+                if self.cancel.is_set() or self.handoff_pending:
+                    return None
+                self.snapshot = observed
+                if observed["requiresControl"]:
+                    self._say("assistant", "handoff")
+                    await self._take_control(observed["destination"])
+                    return None
+                if observed["destination"] not in pages:
+                    raise PolicyViolation("The evidence page left the service scope.")
+                completed = agent.CompletedAction(action=step, before=before, after=observed["destination"], verified=True)
+                if self.task:
+                    self.task.completed_actions.append(completed)
+                    self._update_context()
+                else:
+                    self.memory.completed_steps = [*self.memory.completed_steps, completed][-32:]
+                self._sync_memory()
+            except (PolicyViolation, BrowserUnavailable, Error, httpx.HTTPError, TimeoutError):
+                if self.handoff_pending or self.cancel.is_set():
+                    return None
+                self._record("Additional official page unavailable; retaining previously observed evidence.")
+                reply["diagnostic"] = "source_unavailable"
+                break
+        return reply
 
-    async def start_agent(self, text: str, demo: bool):
+    async def start_agent(self, text: str, demo: bool, intent_override: agent.Intent | None = None):
         self._require_public()
         async with self.lock:
             self._require_public()
             if self.job and not self.job.done():
                 raise PolicyViolation("The assistant is already running.")
-            intent = agent.interpret(text) if not demo else agent.Intent()
+            intent = (intent_override or agent.interpret(text)) if not demo else agent.Intent()
             if intent.blocked:
                 self._say("assistant", "sensitive")
                 return self.status()
@@ -353,6 +455,12 @@ class AgentSession:
             self.memory.selected_service = self.memory.current_goal
             self.memory.pending_question = None
             self.memory.completed_steps = []
+            self.memory.evidence_pages = []
+            self.memory.requested_information = intent.requested_information
+            self.memory.service_variant = intent.service_variant
+            self.browser.observation_focus = intent.service_variant
+            if intent.jurisdiction == "Tamil Nadu":
+                self.memory.state = "Tamil Nadu"
             self._remembered_actions = 0
             self.task = agent.TaskState(goals=list(intent.topics) if not demo else ["demo-signin"],
                                         demo=demo, remaining_budget=self.action_budget)
@@ -408,6 +516,11 @@ class AgentSession:
             try:
                 async with asyncio.timeout(self.task_timeout):
                     await self._execution_loop(topics, demo)
+                    if not demo and self.task.progress == "completed" and not self.cancel.is_set():
+                        self._sync_memory()
+                        reply = await self._ground_current(self.memory.requested_information)
+                        if reply is not None and not self.cancel.is_set() and not self.handoff_pending and self.state != State.PRIVATE:
+                            self._publish_reply(reply)
             except TimeoutError:
                 self.snapshot = None
                 self.task.context = None
@@ -470,7 +583,9 @@ class AgentSession:
                     else:
                         use_model = False
                         self._record("Rejected unsafe model action; using the public catalog.")
-                except agent.MODEL_ERRORS:
+                except agent.MODEL_ERRORS as error:
+                    self.provider_status = {"mode": "deterministic", "status": failure_kind(error)}
+                    self._record(f"Public planning fallback: {failure_kind(error)}.")
                     use_model = False
                     self._record("Gemini unavailable. Continuing with the public catalog.")
             if self.cancel.is_set():
@@ -565,15 +680,22 @@ class AgentSession:
             identifiers = [item["identifier"] for item in (page.get("context") or {}).get("elements", []) if item["kind"] == "link"] if page else []
             return bool(step.identifier in identifiers and step.identifier.startswith("catalog:")
                         and step.identifier[8:] in DESTINATIONS and step.identifier[8:] in page["links"])
-        return step.destination in DESTINATIONS and step.destination not in visited and step.destination in (*topics, "india", "services", "categories")
+        return step.destination in DESTINATIONS and step.destination not in visited and step.destination in (*topics, *related_pages(self.memory.current_goal), "india", "services", "categories")
 
     async def shutdown(self):
-        self.cancel.set()
-        self.desktop_stop.set()
-        self.watch_stop.set()
-        if self.job:
-            await self.job
-        await self.browser.close()
+        async with self._shutdown_lock:
+            if self._closing:
+                return
+            self._closing = True
+            self.cancel.set()
+            self.desktop_stop.set()
+            self.watch_stop.set()
+            if self.planning_task:
+                self.planning_task.cancel()
+                await asyncio.gather(self.planning_task, return_exceptions=True)
+            if self.job:
+                await asyncio.gather(self.job, return_exceptions=True)
+            await self.browser.close()
 
     async def resume(self):
         async with self.lock:

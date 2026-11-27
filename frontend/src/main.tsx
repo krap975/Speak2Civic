@@ -357,7 +357,7 @@ function App() {
             <div className="settings-content">
               <strong>Made for your privacy</strong>
               <p>Only approved public pages are visible to the assistant. Use private control for forms and sign-in.</p>
-              <p>{session.geminiConfigured ? 'AI-assisted navigation is available. If it is unavailable, guided navigation takes over.' : 'Guided mode is active. No API key is needed for navigation or the simulated demo.'}</p>
+              <p>{session.geminiConfigured ? 'AI assistance is configured. If unavailable, guided navigation takes over.' : 'Guided mode is active. No API key is needed for navigation or the simulated demo.'}</p>
               <p>Voice needs on-device speech support and a microphone. Text is always available.</p>
             </div>
           </details>
@@ -393,6 +393,9 @@ function App() {
                 {session.conversation.map(entry => <li className={entry.role} key={entry.id}>
                   <strong>{entry.role === 'user' ? 'You' : 'Speak2Civic'}</strong>
                   <span lang={speechLocale(entry.language ?? language)}>{message(entry)}</span>
+                  {!secure && entry.response_mode && <span className="response-mode">{entry.response_mode === 'gemini' ? 'Gemini explanation · evidence linked' : 'Guided answer · public sources'}</span>}
+                  {!secure && !!entry.evidence?.length && <details className="evidence-details"><summary>Official evidence<ChevronDown size={14} /></summary>
+                    {entry.evidence.map(item => <blockquote key={item.id} cite={item.source}>{item.quote}</blockquote>)}</details>}
                   {!secure && !!entry.sources?.length && <div className="sources">{entry.sources.map(source =>
                     <a key={source.url} href={source.url} target="_blank" rel="noopener noreferrer"><Globe2 size={14} />{source.label}</a>)}</div>}
                 </li>)}

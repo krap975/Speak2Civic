@@ -5,7 +5,8 @@ services:
     shm_size: 256mb
     environment:
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-flash-latest}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash}
+      GEMINI_TIMEOUT_SECONDS: ${GEMINI_TIMEOUT_SECONDS:-30}
       DESKTOP_WS_URL: ws://127.0.0.1:6080
       WATCH_WS_URL: ws://127.0.0.1:6081
     healthcheck:

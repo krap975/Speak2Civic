@@ -1,5 +1,6 @@
 import asyncio
 import os
+import logging
 from urllib.parse import urljoin
 
 import httpx
@@ -8,6 +9,8 @@ from playwright.async_api import BrowserContext, Error, Page, Route, async_playw
 from .observer import OBSERVE, build_context
 from .demo import DOCUMENTS, PRIVATE_SIGNIN
 from .policy import CATALOG, DEMO_DESTINATIONS, PolicyViolation, approved_url
+
+LOGGER = logging.getLogger(__name__)
 
 MAX_DOCUMENT_BYTES = 6 * 1024 * 1024
 MAX_REDIRECTS = 4
@@ -42,6 +45,7 @@ class BrowserUnavailable(Exception):
 
 class BrowserController:
     def __init__(self, transport: httpx.AsyncBaseTransport | None = None):
+        self._close_lock = asyncio.Lock()
         self.transport = transport
         self.playwright = None
         self.browser = None
@@ -51,6 +55,7 @@ class BrowserController:
         self.history: list[str] = []
         self.suspended = False
         self.private = False
+        self.observation_focus: str | None = None
         self._requested_url: str | None = None
         self._document: tuple[str, bytes] | None = None
 
@@ -194,7 +199,7 @@ class BrowserController:
         data["canGoBack"] = len(self.history) > 1
         # Sensitive pages trigger handoff without extracting their text.
         if not data["requiresControl"]:
-            raw = await self.page.evaluate(OBSERVE)
+            raw = await self.page.evaluate(OBSERVE, {"destination": data["destination"], "variant": self.observation_focus})
             if self.private or self.suspended:
                 raise PolicyViolation("Observation was suspended.")
             data["context"] = build_context(raw, url, data).model_dump()
@@ -231,12 +236,20 @@ class BrowserController:
         self.history.pop()
         self.history[-1] = url
 
+    async def _dispose(self, resource, operation: str = "close"):
+        if resource is None:
+            return
+        try:
+            await getattr(resource, operation)()
+        except (Error, ConnectionError):
+            # Driver/browser teardown can race with already-disconnected transports.
+            LOGGER.info("browser cleanup recovered operation=%s disconnected_transport=true", operation)
+
     async def _close_context(self):
-        if self.context:
-            await self.context.close()
-        self.context = None
+        context, self.context = self.context, None
         self.page = None
         self.history.clear()
+        await self._dispose(context)
 
     async def handoff(self, destination: str | None):
         self.private = True
@@ -253,23 +266,23 @@ class BrowserController:
             try:
                 await private_page.goto(CATALOG[destination].url, wait_until="commit", timeout=6000)
             except Error:
-                pass
+                LOGGER.info("private entry load incomplete; assistant remains suspended")
 
     async def discard_private(self):
         await self._close_context()
-        if self.private_browser:
-            await self.private_browser.close()
-            self.private_browser = None
+        private, self.private_browser = self.private_browser, None
+        await self._dispose(private)
         self.suspended = False
         self.private = False
+        if self.browser and not self.browser.is_connected():
+            self.browser = None
+            driver, self.playwright = self.playwright, None
+            await self._dispose(driver, "stop")
 
     async def close(self):
-        try:
+        async with self._close_lock:
             await self.discard_private()
-            if self.browser:
-                await self.browser.close()
-        finally:
-            self.browser = None
-            if self.playwright:
-                await self.playwright.stop()
-                self.playwright = None
+            browser, self.browser = self.browser, None
+            await self._dispose(browser)
+            driver, self.playwright = self.playwright, None
+            await self._dispose(driver, "stop")

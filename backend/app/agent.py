@@ -35,19 +35,40 @@ SENSITIVE = (
 class Intent:
     topics: tuple[str, ...] = ()
     blocked: bool = False
+    jurisdiction: str | None = None
+    requested_information: str = "overview"
+    service_variant: str | None = None
 
 
 def interpret(text: str) -> Intent:
     text = unicodedata.normalize("NFKC", text).casefold()
-    if re.search(r"\d|[@/\\=]", text) or any(term in text for term in SENSITIVE if len(term) > 3):
+    service = None
+    variant = None
+    if re.search(r"learner.{0,15}licen|learning licen|பழகுநர்|பயிற்சி உரிம", text):
+        service, variant = "learner-licence", "learner_licence"
+    elif re.search(r"passport|கடவுச்சீட்டு|பாஸ்போர்ட்", text):
+        service, variant = "passport", "passport"
+    elif re.search(r"aadhaar|aadhar|ஆதார்", text) and re.search(r"update|புதுப்பி|சேவை", text):
+        service, variant = "aadhaar-update", "aadhaar_update"
+    elif re.search(r"income certificate|community certificate|nativity certificate|residence certificate|tn certificates|tamil.{0,25}certificate|e.?sevai|வருமான|சாதிச் சான்றிதழ்", text):
+        service = "tn-certificates"
+        variant = next((key for key in ("income", "community", "nativity", "residence") if key in text), "certificates")
+    question = "fees" if re.search(r"cost|fee|how much|கட்டணம்|selavu|evlo", text) else "documents" if re.search(r"document|ஆவண|aavanam", text) else "eligibility" if re.search(r"eligib|தகுதி", text) else "procedure" if re.search(r"apply|application|pannanum|விண்ணப்ப|how to|how do i", text) else "overview"
+    jurisdiction = "Tamil Nadu" if re.search(r"tamil.?nadu|தமிழ்நாடு|தமிழ் நாடு", text) else None
+    prohibited = tuple(term for term in SENSITIVE if term not in ("aadhaar", "aadhar", "ஆதார்", "கட்டணம்"))
+    if re.search(r"\d|[@/\\=]", text) or any(term in text for term in prohibited if len(term) > 3):
         return Intent(blocked=True)
-    if any(re.search(rf"\b{term}\b", text) for term in ("otp", "pin", "cvv", "pay")):
+    if re.search(r"\b(otp|pin|cvv|pay)\b|my aadhaar (?:number|id|is)|என் ஆதார் எண்", text):
         return Intent(blocked=True)
+    if "ஆதார்" in text and not service:
+        return Intent(blocked=True)
+    if service:
+        return Intent((service,), jurisdiction=jurisdiction, requested_information=question, service_variant=variant)
     topics = []
     for topic, words in TOPICS.items():
         if any(word in text if not word.isascii() else re.search(rf"\b{re.escape(word)}\b", text) for word in words):
             topics.append(topic)
-    return Intent(tuple(topics))
+    return Intent(tuple(topics), jurisdiction=jurisdiction, requested_information=question)
 
 
 class ToolCall(BaseModel):

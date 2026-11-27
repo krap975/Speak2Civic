@@ -18,7 +18,7 @@ def test_context_bounds_and_sanitization():
            'text': ['Useful public information ' * 100] * 100,
            'elements': [{'kind': 'button', 'label': 'Help', 'href': None}] * 100}
     context = build_context(raw, DESTINATIONS['india'].url, navigation)
-    assert len(context.headings) == 12 and len(context.text) == 20
+    assert len(context.headings) == 12 and len(context.text) == 1  # repeated text is deduplicated
     assert len(context.elements) == 30
     assert all(len(text) <= 240 for text in context.text)
     assert context.can_go_back and context.scroll_percent == 40

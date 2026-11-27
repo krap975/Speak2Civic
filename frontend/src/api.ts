@@ -17,6 +17,9 @@ export interface ConversationEntry {
   message: string;
   topic: string | null;
   text?: string;
+  response_mode?: 'gemini' | 'deterministic';
+  diagnostic?: string;
+  evidence?: { id: string; source: string; quote: string }[];
   language?: Language;
   sources?: { url: string; label: string }[];
 }

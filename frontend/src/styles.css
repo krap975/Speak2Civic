@@ -188,3 +188,8 @@ summary::-webkit-details-marker { display: none; }
   .composer-area { padding-top: 4px; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }
+
+.response-mode { font-size: .75rem; color: #aaa; }
+.evidence-details { border-left: 1px solid #444; padding-left: 12px; }
+.evidence-details summary { display: flex; align-items: center; gap: 8px; min-height: 44px; font-size: .875rem; color: #ccc; }
+.evidence-details blockquote { margin: 8px 0 16px; color: #bbb; font-size: .875rem; line-height: 1.65; }
